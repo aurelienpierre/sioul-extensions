@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The people of your threads, as one set of contacts (the plan's §5,
+//! decisions 6 to 9; door-api.md §7): who opened, commented on or reviewed
+//! the issues and pull requests of the four sets, in the last twelve months.
+//!
+//! - **Who**: a person's own account only: never a bot, a mannequin (an
+//!   account of an import) or an organisation, never the signed-in account.
+//!   Only the people of these threads, never a repository's whole crowd, and
+//!   no commit's author (decision 6).
+//! - **Read**: an item's comments (`GET /repos/{o}/{r}/issues/{n}/comments`)
+//!   only when it changed since its people were last read, and then only
+//!   `since` that time (the last twelve months on a first read); a pull
+//!   request's reviews (`GET /repos/{o}/{r}/pulls/{n}/reviews`) likewise.
+//!   Then each person's public profile (`GET /users/{login}`), at most once a
+//!   month (the memo keeps the day). Of a comment or a review, only who wrote
+//!   it and when: never a word of it.
+//! - **Handed**: each person whose profile was read this run, most recent
+//!   activity first: their account's number as the id (a
+//!   renamed account stays one person), the profile's name (else the login),
+//!   its company, its **public** e-mail address when it shows one (never a
+//!   `noreply` address, never a commit's: decision 7), and the profile's
+//!   address. Never an avatar, a biography, a location. Sioul only adds to
+//!   cards and never deletes one, so a person not handed this run keeps their
+//!   card as it is; the set says `let_go`: a card the person deletes does not
+//!   come back (decision 9).
+//! - **2,000 people at most** (decision 6): the memo knows each person whose
+//!   profile was read, by the day it was; a person not known yet is read only
+//!   while fewer than 2,000 are, and a person whose profile was last read
+//!   more than [`FORGOTTEN_DAYS`] days ago (no activity in your threads for
+//!   over a year since) leaves the known, making room. When the memo must
+//!   shed what it knows to fit, the bound loosens by that much.
+//! - **Bounded requests**: threads use at most half the requests a run has
+//!   left, and profiles the rest; what does not fit waits for the next run (an
+//!   item's time is written only once its people are all read).
+//! - **Counted**: how many people each set's threads hold, as numbers only,
+//!   in the extension's log.
+
+use crate::api::{API, Client, Got, MOST_REQUESTS, Stop};
+use crate::items::{self, Item, Someone};
+use serde_json::Value;
+use sioul_extension::{Contact, ContactSet, url};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The set's id, stable: the person's choice of address book is kept by it.
+pub const SET_ID: &str = "people";
+const EN: &str = "People of your threads";
+const FR: &str = "Les personnes de vos fils de discussion";
+/// The most people handed (decision 6).
+pub const MOST_PEOPLE: usize = 2_000;
+/// The window of activity that counts: twelve months.
+const YEAR: i64 = 365 * 86_400;
+/// A profile is read again after this many days.
+const MONTH_DAYS: i64 = 30;
+/// A person whose profile was last read this many days ago is no longer
+/// known: twelve months of the window and a month of reading.
+pub const FORGOTTEN_DAYS: i64 = 395;
+/// The most pages of an item's comments, or of a pull request's reviews, read in one run.
+const MOST_PAGES: usize = 3;
+const PAGE: usize = 100;
+
+/// A thread: an item handed this run, and the sets it is in (a bit each, in the sets' order).
+pub struct Thread<'a> {
+    pub item: &'a Item,
+    pub sets: u8,
+}
+
+/// Someone seen in the threads: their latest activity there, its login then, the sets and items they were seen in.
+struct Noted {
+    login: String,
+    last: i64,
+    sets: u8,
+    items: BTreeSet<String>,
+}
+
+/// What reading the people came to.
+pub struct Outcome {
+    pub set: ContactSet,
+    /// The items whose people are all read now.
+    pub read: Vec<String>,
+    /// The people whose profile was asked now (read, or no longer there).
+    pub asked: Vec<String>,
+    /// Numbers for the log.
+    pub line: String,
+}
+
+/// A public e-mail address as a card may hold it; never a `noreply` one (GitHub's `…@users.noreply.github.com`, or any address that says it takes no reply).
+fn public_address(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (local, domain) = text.rsplit_once('@')?;
+    let lower = text.to_ascii_lowercase();
+    let reads = !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && text.len() <= 254 && !text.chars().any(|c| c.is_whitespace() || c.is_control());
+    (reads && !lower.contains("noreply") && !lower.contains("no-reply")).then(|| text.to_string())
+}
+
+/// A person of a public profile (`GET /users/{login}`), when it is still the account `id` and a person's.
+fn person(profile: &Value, id: u64) -> Option<Contact> {
+    if profile["id"].as_u64() != Some(id) || profile["type"].as_str() != Some("User") {
+        return None;
+    }
+    let login = profile["login"].as_str().filter(|login| items::login_reads(login))?;
+    let name = profile["name"].as_str().map(items::one_line).filter(|name| !name.is_empty()).unwrap_or_else(|| login.to_string());
+    // GitHub writes an organisation's company as "@octo": the name without its sign.
+    let org = profile["company"].as_str().map(items::one_line).map(|company| company.trim_start_matches('@').trim().to_string()).unwrap_or_default();
+    let emails = profile["email"].as_str().and_then(public_address).into_iter().collect();
+    Some(Contact { id: id.to_string(), name, org, emails, profiles: vec![format!("https://github.com/{login}")], ..Contact::default() })
+}
+
+/// Who of `list` (comments or reviews) to note, with when: their `key` time within the window.
+fn each(list: &[Value], key: &str, mut note: impl FnMut(Someone, i64)) {
+    for one in list {
+        if let (Some(someone), Some(at)) = (items::someone(&one["user"], one["author_association"].as_str()), one[key].as_str().and_then(items::seconds)) {
+            note(someone, at);
+        }
+    }
+}
+
+/// Every page (three at most) of a list at `base`: true when it was read in full.
+fn pages(client: &mut Client, base: &str, query: &[(&str, &str)], key: &str, mut note: impl FnMut(Someone, i64)) -> Result<bool, Stop> {
+    for page in 1..=MOST_PAGES {
+        if !client.may_ask(false) {
+            return Ok(false);
+        }
+        let page_text = page.to_string();
+        let mut pairs: Vec<(&str, &str)> = query.to_vec();
+        pairs.extend([("per_page", "100"), ("page", page_text.as_str())]);
+        match client.get(&url::with_query(base, &pairs), None, false)? {
+            Got::Fresh(Value::Array(list), _) => {
+                each(&list, key, &mut note);
+                if list.len() < PAGE {
+                    return Ok(true);
+                }
+            }
+            // The item is gone: nothing more to read of it.
+            Got::Missing => return Ok(true),
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+/// The people of `threads`: `read` (each item's last read), `profiles` (each person's last profile day), `me` the account.
+pub fn read(client: &mut Client, threads: &[Thread], read: &BTreeMap<String, i64>, profiles: &BTreeMap<String, i64>, me: u64, now: i64, set_ids: &[&str], french: bool) -> Result<Outcome, Stop> {
+    let window = now - YEAR;
+    let today = now.div_euclid(86_400);
+    let mut order: Vec<&Thread> = threads.iter().collect();
+    order.sort_by(|a, b| b.item.updated.cmp(&a.item.updated).then(a.item.id.cmp(&b.item.id)));
+    let mut noted: BTreeMap<u64, Noted> = BTreeMap::new();
+    let note = |noted: &mut BTreeMap<u64, Noted>, someone: Someone, at: i64, thread: &Thread| {
+        if someone.id == me || at < window {
+            return;
+        }
+        let seen = noted.entry(someone.id).or_insert_with(|| Noted { login: someone.login.clone(), last: at, sets: 0, items: BTreeSet::new() });
+        if at >= seen.last {
+            seen.last = at;
+            seen.login = someone.login;
+        }
+        seen.sets |= thread.sets;
+        seen.items.insert(thread.item.id.clone());
+    };
+    // The threads, the most recently changed first, with half of what this run has left.
+    let threads_until = client.asked + MOST_REQUESTS.saturating_sub(client.asked) / 2;
+    let mut whole: Vec<String> = Vec::new();
+    for thread in order {
+        let item = thread.item;
+        let changed = items::seconds(&item.updated).unwrap_or(i64::MAX);
+        let last = read.get(&item.id).copied();
+        if last.is_some_and(|at| at >= changed) {
+            continue;
+        }
+        if changed < window {
+            whole.push(item.id.clone());
+            continue;
+        }
+        if client.asked >= threads_until {
+            continue;
+        }
+        if last.is_none()
+            && let (Some(author), Some(at)) = (&item.author, items::seconds(&item.created))
+        {
+            note(&mut noted, author.clone(), at, thread);
+        }
+        let since = sioul_extension::ical::rfc3339(last.unwrap_or(window).max(window));
+        let comments = format!("{API}/repos/{}/issues/{}/comments", item.repo, item.number);
+        let mut all = pages(client, &comments, &[("since", &since)], "updated_at", |someone, at| note(&mut noted, someone, at, thread))?;
+        if item.pull && all {
+            let reviews = format!("{API}/repos/{}/pulls/{}/reviews", item.repo, item.number);
+            all = pages(client, &reviews, &[], "submitted_at", |someone, at| note(&mut noted, someone, at, thread))?;
+        }
+        if all {
+            whole.push(item.id.clone());
+        }
+    }
+
+    // Their profiles, the most recent first, 2,000 at most, each once a month at most.
+    let mut people: Vec<(u64, Noted)> = noted.into_iter().collect();
+    people.sort_by(|(a_id, a), (b_id, b)| b.last.cmp(&a.last).then(a_id.cmp(b_id)));
+    let past_bound = people.len().saturating_sub(MOST_PEOPLE);
+    let mut per_set = vec![0usize; set_ids.len()];
+    for (_, seen) in &people {
+        for (index, count) in per_set.iter_mut().enumerate() {
+            if seen.sets & (1 << index) != 0 {
+                *count += 1;
+            }
+        }
+    }
+    let in_all = people.len();
+    people.truncate(MOST_PEOPLE);
+    let mut contacts: Vec<Contact> = Vec::new();
+    let mut asked: Vec<String> = Vec::new();
+    let mut blocked: BTreeSet<String> = BTreeSet::new();
+    let (mut recent, mut waiting, mut past_bound) = (0usize, 0usize, past_bound);
+    let mut known = profiles.values().filter(|day| today - **day <= FORGOTTEN_DAYS).count();
+    for (id, seen) in people {
+        let day = profiles.get(&id.to_string()).filter(|day| today - **day <= FORGOTTEN_DAYS);
+        if day.is_some_and(|day| today - day < MONTH_DAYS) {
+            recent += 1;
+            continue;
+        }
+        if day.is_none() {
+            if known >= MOST_PEOPLE {
+                past_bound += 1;
+                continue;
+            }
+            known += 1;
+        }
+        let got = if client.may_ask(false) { Some(client.get(&format!("{API}/users/{}", seen.login), None, false)?) } else { None };
+        match got {
+            Some(Got::Fresh(profile, _)) => {
+                asked.push(id.to_string());
+                if let Some(contact) = person(&profile, id).and_then(Contact::bounded) {
+                    contacts.push(contact);
+                }
+            }
+            // Renamed since, or gone: asked again in a month, or when it writes again.
+            Some(Got::Missing) => asked.push(id.to_string()),
+            _ => {
+                waiting += 1;
+                blocked.extend(seen.items);
+            }
+        }
+    }
+    let read_now: Vec<String> = whole.into_iter().filter(|id| !blocked.contains(id)).collect();
+    let counts: Vec<String> = set_ids.iter().zip(&per_set).map(|(set, count)| format!("{set} {count}")).collect();
+    let line = format!(
+        "people seen in the threads read: {}, {in_all} in all; {} profile(s) read, {recent} read this month already, {waiting} waiting for the next run, {past_bound} past the bound of {MOST_PEOPLE}",
+        counts.join(", "),
+        asked.len()
+    );
+    Ok(Outcome { set: ContactSet { id: SET_ID.into(), name: (if french { FR } else { EN }).into(), people: contacts }, read: read_now, asked, line })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_profile_gives_a_name_a_company_a_public_address_and_its_page_nothing_else() {
+        let profile = json!({ "login": "octo-reviewer", "id": 583_302, "type": "User", "name": "Octo\nReviewer", "company": "@example", "email": "octo-reviewer@example.org", "avatar_url": "https://avatars.githubusercontent.com/u/583302", "bio": "An invented biography.", "location": "Example City", "blog": "https://example.org" });
+        let contact = person(&profile, 583_302).unwrap();
+        assert_eq!(
+            serde_json::to_value(&contact).unwrap(),
+            json!({ "id": "583302", "name": "Octo Reviewer", "emails": ["octo-reviewer@example.org"], "org": "example", "profiles": ["https://github.com/octo-reviewer"] }),
+            "never the avatar, the biography, the location or the blog"
+        );
+        // No name: the login. No public address: none.
+        let bare = person(&json!({ "login": "octo-quiet", "id": 7, "type": "User", "name": null, "company": null, "email": null }), 7).unwrap();
+        assert_eq!((bare.name.as_str(), bare.emails.len(), bare.org.as_str()), ("octo-quiet", 0, ""));
+        // Another account than the one seen, a bot, an organisation: nobody.
+        assert_eq!(person(&json!({ "login": "octo", "id": 8, "type": "User" }), 7), None);
+        assert_eq!(person(&json!({ "login": "octo-ci", "id": 7, "type": "Bot" }), 7), None);
+        for noreply in ["583302+octo-reviewer@users.noreply.github.com", "octo-reviewer@users.noreply.github.com", "noreply@example.org", "no-reply@example.org", "NoReply@Example.org"] {
+            assert_eq!(public_address(noreply), None, "{noreply}");
+        }
+        for wrong in ["octo", "@example.org", "octo@example", "octo @example.org", "octo@.org"] {
+            assert_eq!(public_address(wrong), None, "{wrong}");
+        }
+        assert_eq!(public_address(" Octo@Example.org ").as_deref(), Some("Octo@Example.org"));
+    }
+}

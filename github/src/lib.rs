@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The GitHub issues and pull requests that are yours, as tasks, for Sioul.
+//! Read only: every request is a `GET`, nothing is ever written to GitHub.
+//!
+//! **Signing in** is a fine-grained personal access token the person makes
+//! on github.com (Issues read, Pull requests read, Metadata read: the
+//! manifest's `make_token` opens that page with those rights filled in) and
+//! pastes into Sioul's form. The `sign-in` call checks it with `GET /user`
+//! and keeps it with the account's login and number in the extension's
+//! secret; it never reaches the log nor a problem's words.
+//!
+//! **Each refresh** (door-api.md §3):
+//!
+//! 1. **Seven searches** (`GET /search/issues`), issues and pull requests
+//!    always apart (GitHub refuses a fine-grained token's search that could
+//!    mix them), each `is:open … archived:false`, sorted by their last change,
+//!    100 a page: assigned to you (two), your review asked (one, pull
+//!    requests), opened by you (two), mentioning you (two). Each carries the
+//!    validator the memo kept: an answer `304` hands the same items again and
+//!    costs nothing on GitHub's rate limit.
+//! 2. **Four sets**, in this order, strongest first: `assigned`, `reviews`,
+//!    `authored`, `mentioned`; an item in several is the same item in each,
+//!    with its strongest reason. A set is `whole` only when each of its
+//!    searches answered in full (no page refused, `incomplete_results`
+//!    false, within GitHub's 1,000 and this call's bounds).
+//! 3. **What left a whole set** (an item the memo says it handed open last
+//!    time, no longer found by any search): first one search of what closed
+//!    since the last full read (`is:closed … involves:@me updated:>=`), then
+//!    each one still unknown asked for by its number (twenty a run at most,
+//!    the rest at the next): closed, it is handed closed (done or dropped);
+//!    still open but changed less than an hour ago, it is handed as it is
+//!    (the search may lag); otherwise, or no longer shown (404, 410, 403),
+//!    it is left out, and Sioul lets its task go. A transferred issue (301)
+//!    is followed once, and handed with its old addresses to bind by.
+//! 4. **The people of these threads** ([`people`]): who opened, commented on
+//!    or reviewed them in the last twelve months, as one set of contacts.
+//! 5. **GitHub's limits**: the requests one after the other; a stop at
+//!    `x-ratelimit-remaining: 0`, `retry-after` or a refusal that names the
+//!    rate limit, with the problem `unreachable`, no task handed, and the
+//!    memo saying when GitHub may be asked again (no request before then).
+
+mod api;
+mod items;
+mod memo;
+mod people;
+#[cfg(test)]
+#[path = "../tests/recorded.rs"]
+mod recorded;
+
+use api::{API, Client, Got, Stop};
+use items::Item;
+use memo::{Cached, Kept, Memo};
+use serde::{Deserialize, Serialize};
+use sioul_extension::{Call, Extension, Host, Problem, ProblemKind, RefreshReply, Refreshed, SignInReply, TaskSet, TaskState, Why, url};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The extension.
+pub struct GitHub;
+
+sioul_extension::export!(GitHub);
+
+/// The most the keyring keeps for an extension (docs/extensions.md).
+const KEPT_BYTES: usize = 2400;
+/// An item still open, no longer listed, that changed less than this long
+/// ago is handed as it is: GitHub's search may not see the change yet.
+const SETTLED: i64 = 3600;
+/// The most items asked for by their number in one run.
+const MOST_CHECKS: usize = 20;
+/// A search's page, and the most pages GitHub gives (1,000 items).
+const PAGE: usize = 100;
+const MOST_PAGES: usize = 10;
+
+/// The searches, by a short key the memo keeps: issues and pull requests apart.
+const SEARCHES: [(&str, &str); 7] = [
+    ("ai", "is:open is:issue assignee:@me archived:false"),
+    ("ap", "is:open is:pr assignee:@me archived:false"),
+    ("rp", "is:open is:pr user-review-requested:@me archived:false"),
+    ("oi", "is:open is:issue author:@me archived:false"),
+    ("op", "is:open is:pr author:@me archived:false"),
+    ("mi", "is:open is:issue mentions:@me archived:false"),
+    ("mp", "is:open is:pr mentions:@me archived:false"),
+];
+
+/// A set: its id (door-api.md §3, fixed), its names, its reason, its searches.
+struct Set {
+    id: &'static str,
+    en: &'static str,
+    fr: &'static str,
+    why: Why,
+    searches: &'static [&'static str],
+}
+
+/// The four sets, strongest first: Sioul writes an item found in several
+/// into the first that has a list.
+const SETS: [Set; 4] = [
+    Set { id: "assigned", en: "Assigned to you", fr: "Qui vous sont confiés", why: Why::Assigned, searches: &["ai", "ap"] },
+    Set { id: "reviews", en: "Reviews asked of you", fr: "Relectures demandées", why: Why::Review, searches: &["rp"] },
+    Set { id: "authored", en: "Opened by you", fr: "Ouverts par vous", why: Why::Authored, searches: &["oi", "op"] },
+    Set { id: "mentioned", en: "Mentioning you", fr: "Qui vous mentionnent", why: Why::Mentioned, searches: &["mi", "mp"] },
+];
+
+/// What the keyring holds: the token, the account's login and number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Account {
+    t: String,
+    l: String,
+    i: u64,
+}
+
+impl Extension for GitHub {
+    fn sign_in(host: &mut dyn Host, call: &Call) -> SignInReply {
+        let token = call.credentials.as_ref().and_then(|c| c.token.as_deref()).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        let Some(token) = token else {
+            return SignInReply::Problem(Problem::new(ProblemKind::SignIn, "no access token was given"));
+        };
+        // Sioul hides it already; hidden here too, before anything else.
+        host.hide(&[&token]);
+        // A token is printable ASCII, no space: anything else would not cross as a header.
+        if token.len() > 1_024 || !token.chars().all(|c| c.is_ascii_graphic()) {
+            host.log("sign-in: what was pasted does not read as an access token");
+            return SignInReply::Problem(Problem::new(ProblemKind::SignIn, "what was pasted does not read as an access token"));
+        }
+        let mut client = Client::new(host, token.clone());
+        let got = client.get(&format!("{API}/user"), None, false);
+        let fault = match got {
+            Ok(Got::Fresh(user, _)) => {
+                let login = user["login"].as_str().filter(|l| !l.is_empty() && l.len() <= 39 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+                match (login, user["id"].as_u64()) {
+                    (Some(login), Some(id)) => {
+                        let kept = serde_json::to_string(&Account { t: token, l: login.to_string(), i: id }).unwrap_or_default();
+                        if kept.len() > KEPT_BYTES {
+                            Fault::SignIn("the access token is longer than the keyring keeps".into())
+                        } else {
+                            match host.keep_secret(&kept) {
+                                Ok(()) => {
+                                    host.log("signed in to GitHub");
+                                    return SignInReply::SignedIn;
+                                }
+                                Err(refused) => Fault::from_refused(&refused.0),
+                            }
+                        }
+                    }
+                    _ => Fault::Changed("GitHub's account does not read".into()),
+                }
+            }
+            Ok(other) => Fault::of(other, "the account"),
+            Err(stop) => Fault::Stopped(stop),
+        };
+        host.log(&format!("sign-in: {}", fault.detail()));
+        SignInReply::Problem(fault.problem())
+    }
+
+    fn refreshed(host: &mut dyn Host, call: &Call) -> Refreshed {
+        let account = match host.secret() {
+            Ok(Some(text)) => match serde_json::from_str::<Account>(&text) {
+                Ok(account) if !account.t.is_empty() => account,
+                _ => return Refreshed::problem(ProblemKind::SignIn, "the sign-in kept does not read"),
+            },
+            Ok(None) => return Refreshed::problem(ProblemKind::SignIn, "no sign-in kept"),
+            Err(refused) => return Refreshed { reply: RefreshReply { problem: Some(Fault::from_refused(&refused.0).problem()), ..RefreshReply::default() }, ..Refreshed::default() },
+        };
+        host.hide(&[&account.t]);
+        let now = host.now();
+        let old = Memo::read(call.memo.as_deref(), account.i);
+        if old.w > now && old.w <= now + api::LONGEST_WAIT {
+            host.log(&format!("refresh: GitHub asked to wait until {}: nothing asked", sioul_extension::ical::rfc3339(old.w)));
+            return Refreshed::problem(ProblemKind::Unreachable, "GitHub asked to wait");
+        }
+        let mut client = Client::new(host, account.t.clone());
+        match read(&mut client, &old, now, call.french()) {
+            Ok(refreshed) => refreshed,
+            Err(stop) => {
+                let fault = Fault::Stopped(stop);
+                client.host.log(&format!("refresh: stopped after {} request(s), nothing handed: {}", client.asked, fault.detail()));
+                // The memo as it came, saying when GitHub may be asked again; nothing else of this run.
+                let memo = match stop {
+                    Stop::Limited(until) => Some(Memo { w: until, ..old }.text()),
+                    Stop::Token => None,
+                };
+                Refreshed { reply: RefreshReply { problem: Some(fault.problem()), ..RefreshReply::default() }, tasks: Vec::new(), memo, let_go: Vec::new() }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the searches
+
+/// What a search came to.
+enum Searched {
+    /// `304`: the items the memo kept for it.
+    Unchanged,
+    /// Its items, whether they are all it holds, and its first page's validator.
+    Fresh { items: Vec<Item>, whole: bool, validator: Option<String> },
+    /// Not read: a problem worth saying, when the person can mend it or the extension needs an update.
+    Failed(Option<Fault>),
+}
+
+/// A search's address, for one page.
+fn search_address(query: &str, page: usize) -> String {
+    url::with_query(&format!("{API}/search/issues"), &[("q", query), ("sort", "updated"), ("order", "desc"), ("per_page", &PAGE.to_string()), ("page", &page.to_string())])
+}
+
+/// Every page of a search (`pages` at most), the first with `validator`.
+fn search(client: &mut Client, query: &str, validator: Option<&str>, pages: usize) -> Result<Searched, Stop> {
+    let mut items = Vec::new();
+    let mut whole = true;
+    let mut first_validator = None;
+    for page in 1..=pages {
+        if !client.may_ask(true) {
+            whole = false;
+            break;
+        }
+        let got = client.get(&search_address(query, page), if page == 1 { validator } else { None }, true)?;
+        match got {
+            Got::Unchanged if page == 1 => return Ok(Searched::Unchanged),
+            Got::Fresh(body, tag) => {
+                if page == 1 {
+                    first_validator = tag;
+                }
+                let Some(list) = body["items"].as_array() else {
+                    if page == 1 {
+                        return Ok(Searched::Failed(Some(Fault::Changed("a search's answer holds no items".into()))));
+                    }
+                    whole = false;
+                    break;
+                };
+                if body["incomplete_results"].as_bool() != Some(false) {
+                    whole = false;
+                }
+                for one in list {
+                    match items::read(one) {
+                        Some(item) => items.push(item),
+                        None => whole = false,
+                    }
+                }
+                let total = body["total_count"].as_u64().unwrap_or(u64::MAX);
+                if total > (MOST_PAGES * PAGE) as u64 {
+                    whole = false;
+                }
+                if list.len() < PAGE || (page * PAGE) as u64 >= total {
+                    break;
+                }
+                if page == pages {
+                    whole = false;
+                }
+            }
+            other if page == 1 => {
+                return Ok(Searched::Failed(match other {
+                    Got::Failed(422, said) => Some(Fault::Changed(format!("GitHub refused a search: {said}"))),
+                    Got::Failed(403, said) => Some(Fault::Refused(format!("GitHub refused a search: {said}"))),
+                    _ => None,
+                }));
+            }
+            // A later page that did not come: what came is not all.
+            _ => {
+                whole = false;
+                break;
+            }
+        }
+    }
+    Ok(Searched::Fresh { items, whole, validator: first_validator })
+}
+
+// ---------------------------------------------------------------- what left a set
+
+/// What became of an item no longer listed.
+enum Fate {
+    /// Handed as it is now: closed, or open and changed a moment ago; with
+    /// the addresses it had before it moved.
+    Handed(Item, Vec<String>),
+    /// Handed as last kept: it could not be asked for this run.
+    AsKept,
+    /// Left out: Sioul lets its task go.
+    Gone,
+    /// It moved, and is listed under its new id: its old addresses go with it.
+    Moved(String, Vec<String>),
+}
+
+/// An item asked for by its number (one redirect followed).
+fn check(client: &mut Client, kept: &Kept, listed: &BTreeSet<String>, now: i64) -> Result<Fate, Stop> {
+    // The memo is the device's, read as any answer is: a repository's name goes into a path only once it reads as one.
+    if items::repo_of(&format!("{API}/repos/{}", kept.r)).is_none() || kept.n == 0 {
+        return Ok(Fate::Gone);
+    }
+    let before = vec![items::page(&kept.r, kept.n, false), items::page(&kept.r, kept.n, true)];
+    let mut got = client.get(&format!("{API}/repos/{}/issues/{}", kept.r, kept.n), None, false)?;
+    let mut moved = false;
+    if let Got::Moved(to) = got.clone() {
+        if !client.may_ask(false) {
+            return Ok(Fate::AsKept);
+        }
+        moved = true;
+        got = client.get(&to, None, false)?;
+    }
+    Ok(match got {
+        Got::Fresh(body, _) => match items::read(&body) {
+            None => Fate::AsKept,
+            Some(item) => {
+                let before = if moved { before } else { Vec::new() };
+                if item.state != TaskState::Open {
+                    Fate::Handed(item, before)
+                } else if listed.contains(&item.id) {
+                    Fate::Moved(item.id, before)
+                } else if items::seconds(&item.updated).is_some_and(|at| now - at < SETTLED) {
+                    Fate::Handed(item, before)
+                } else {
+                    Fate::Gone
+                }
+            }
+        },
+        // No longer shown to this token: deleted, transferred out of its reach, or out of the token's repositories.
+        Got::Missing | Got::Failed(403, _) => Fate::Gone,
+        _ => Fate::AsKept,
+    })
+}
+
+// ---------------------------------------------------------------- the run
+
+/// Counts for the log: never a name, a title nor a repository.
+#[derive(Default)]
+struct Counts {
+    checked: usize,
+    closed: usize,
+    gone: usize,
+    held: usize,
+}
+
+fn read(client: &mut Client, old: &Memo, now: i64, french: bool) -> Result<Refreshed, Stop> {
+    // 1. The searches, strongest first.
+    let mut data: BTreeMap<String, Item> = BTreeMap::new();
+    let mut found: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut complete: BTreeSet<&str> = BTreeSet::new();
+    let mut caches: BTreeMap<String, Cached> = BTreeMap::new();
+    let mut said: Option<Fault> = None;
+    let mut answered = 0usize;
+    for (key, query) in SEARCHES {
+        // A validator only when the memo can hand every item of its answer again.
+        let cached = old.s.get(key).filter(|c| c.k.iter().all(|id| old.item(id).is_some()));
+        match search(client, query, cached.map(|c| c.e.as_str()), MOST_PAGES)? {
+            Searched::Unchanged => {
+                answered += 1;
+                let cached = cached.cloned().unwrap_or_default();
+                for id in &cached.k {
+                    if let Some(item) = old.item(id) {
+                        data.entry(id.clone()).or_insert(item);
+                    }
+                }
+                found.insert(key, cached.k.clone());
+                complete.insert(key);
+                caches.insert(key.to_string(), cached);
+            }
+            Searched::Fresh { items, whole, validator } => {
+                answered += 1;
+                let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+                for item in items {
+                    data.insert(item.id.clone(), item);
+                }
+                if whole {
+                    complete.insert(key);
+                    if let Some(e) = validator {
+                        caches.insert(key.to_string(), Cached { e, k: ids.clone() });
+                    }
+                }
+                found.insert(key, ids);
+            }
+            Searched::Failed(fault) => {
+                found.insert(key, Vec::new());
+                said = said.or(fault);
+            }
+        }
+    }
+    if answered == 0 && said.is_none() {
+        said = Some(Fault::Unreachable("no search answered".into()));
+    }
+    let set_found = |set: &Set| -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for id in set.searches.iter().flat_map(|key| found.get(key).into_iter().flatten()) {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    };
+    let set_complete = |set: &Set| set.searches.iter().all(|key| complete.contains(key));
+    let listed: BTreeSet<String> = found.values().flatten().cloned().collect();
+
+    // 2. What left a whole set: each id once, with the sets it was handed open in last time.
+    let mut missing: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+    for set in SETS.iter().filter(|set| set_complete(set)) {
+        for id in old.l.get(set.id).into_iter().flatten().filter(|id| !listed.contains(*id)) {
+            missing.entry(id.clone()).or_default().push(set.id);
+        }
+    }
+    let mut fates: BTreeMap<String, Fate> = BTreeMap::new();
+    let mut counts = Counts::default();
+    // 2a. What closed since the last full read: one search per kind that left (one page).
+    if !missing.is_empty() && old.f > 0 {
+        let since = &sioul_extension::ical::rfc3339(old.f - 86_400)[..10];
+        for (pull, kind) in [(false, "issue"), (true, "pr")] {
+            if !missing.keys().any(|id| old.i.get(id).is_some_and(|kept| kept.p == pull)) {
+                continue;
+            }
+            let query = format!("is:closed is:{kind} involves:@me archived:false updated:>={since}");
+            if let Searched::Fresh { items, .. } = search(client, &query, None, 1)? {
+                for item in items.into_iter().filter(|item| item.state != TaskState::Open && missing.contains_key(&item.id)) {
+                    fates.insert(item.id.clone(), Fate::Handed(item, Vec::new()));
+                }
+            }
+        }
+    }
+    // 2b. The others, by their number, twenty at most; the rest as kept, for the next run.
+    for id in missing.keys() {
+        if fates.contains_key(id) {
+            continue;
+        }
+        let Some(kept) = old.i.get(id) else {
+            fates.insert(id.clone(), Fate::Gone);
+            continue;
+        };
+        if counts.checked >= MOST_CHECKS || !client.may_ask(false) {
+            fates.insert(id.clone(), Fate::AsKept);
+            continue;
+        }
+        counts.checked += 1;
+        fates.insert(id.clone(), check(client, kept, &listed, now)?);
+    }
+
+    // 3. The sets: what each found, and what left it handed as it is now.
+    let mut also: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut members: Vec<(Vec<String>, bool)> = Vec::new();
+    let mut handed: BTreeMap<String, Item> = BTreeMap::new();
+    for set in &SETS {
+        let mut ids = set_found(set);
+        let mut whole = set_complete(set);
+        for (id, fate) in fates.iter().filter(|(id, _)| missing.get(*id).is_some_and(|sets| sets.contains(&set.id))) {
+            match fate {
+                Fate::Handed(item, before) => {
+                    if !ids.contains(&item.id) {
+                        ids.push(item.id.clone());
+                    }
+                    if !before.is_empty() {
+                        also.entry(item.id.clone()).or_default().extend(before.iter().cloned());
+                    }
+                    handed.insert(item.id.clone(), item.clone());
+                }
+                Fate::AsKept => match old.item(id) {
+                    Some(item) => {
+                        if !ids.contains(id) {
+                            ids.push(id.clone());
+                        }
+                        handed.entry(id.clone()).or_insert(item);
+                    }
+                    // Not enough kept to say it: the set cannot say it is whole.
+                    None => whole = false,
+                },
+                Fate::Moved(new, before) => {
+                    also.entry(new.clone()).or_default().extend(before.iter().cloned());
+                }
+                Fate::Gone => {}
+            }
+        }
+        members.push((ids, whole));
+    }
+    for fate in fates.values() {
+        match fate {
+            Fate::Handed(item, _) if item.state != TaskState::Open => counts.closed += 1,
+            Fate::Handed(..) | Fate::AsKept => counts.held += 1,
+            Fate::Gone => counts.gone += 1,
+            Fate::Moved(..) => {}
+        }
+    }
+    // Each item's strongest reason, across every set it is in.
+    let mut why: BTreeMap<&String, Why> = BTreeMap::new();
+    for (set, (ids, _)) in SETS.iter().zip(&members) {
+        for id in ids {
+            let strongest = why.entry(id).or_insert(set.why);
+            if items::strength(set.why) < items::strength(*strongest) {
+                *strongest = set.why;
+            }
+        }
+    }
+    let item_of = |id: &String| handed.get(id).or_else(|| data.get(id));
+    let mut tasks = Vec::new();
+    let mut lines = Vec::new();
+    for (set, (ids, whole)) in SETS.iter().zip(&members) {
+        let items = ids.iter().filter_map(|id| item_of(id).map(|item| item.task(why[id], also.get(id).map(Vec::as_slice).unwrap_or(&[])))).collect();
+        let bounded = TaskSet { id: set.id.into(), name: (if french { set.fr } else { set.en }).into(), whole: *whole, items }.bounded();
+        lines.push(format!("{} {}{}", set.id, bounded.items.len(), if bounded.whole { "" } else { " (not whole)" }));
+        tasks.push(bounded);
+    }
+
+    // 4. The people of these threads.
+    let mut sets_of: BTreeMap<&String, u8> = BTreeMap::new();
+    for (index, (ids, _)) in members.iter().enumerate() {
+        for id in ids {
+            *sets_of.entry(id).or_default() |= 1 << index;
+        }
+    }
+    let threads: Vec<people::Thread> = sets_of.iter().filter_map(|(id, sets)| item_of(id).map(|item| people::Thread { item, sets: *sets })).collect();
+    let set_ids: Vec<&str> = SETS.iter().map(|set| set.id).collect();
+    let people = people::read(client, &threads, &old.c, &old.p, old.a, now, &set_ids, french)?;
+
+    // 5. The memo: the validators of searches answered in full, each set's ids handed open, what a task needs of each, when people were read.
+    let mut memo = Memo { f: if complete.len() == SEARCHES.len() { now } else { old.f }, w: 0, s: caches, c: old.c.clone(), p: old.p.clone(), ..Memo::fresh(old.a) };
+    for id in &people.read {
+        memo.c.insert(id.clone(), now);
+    }
+    for id in &people.asked {
+        memo.p.insert(id.clone(), now.div_euclid(86_400));
+    }
+    memo.p.retain(|_, day| now.div_euclid(86_400) - *day <= people::FORGOTTEN_DAYS);
+    for (set, (ids, _)) in SETS.iter().zip(&members) {
+        let open: Vec<String> = if set_complete(set) {
+            let mut open: Vec<String> = ids.iter().filter(|id| item_of(id).is_some_and(|item| item.state == TaskState::Open)).cloned().collect();
+            // Held without its words: still to be asked for at the next run.
+            for (id, _) in fates.iter().filter(|(id, fate)| matches!(fate, Fate::AsKept) && missing.get(*id).is_some_and(|sets| sets.contains(&set.id))) {
+                if !open.contains(id) {
+                    open.push(id.clone());
+                }
+            }
+            open
+        } else {
+            // Not read in full: what it held last stays to be asked for once it is.
+            let mut carried: Vec<String> = ids.iter().filter(|id| item_of(id).is_some_and(|item| item.state == TaskState::Open)).cloned().collect();
+            for id in old.l.get(set.id).into_iter().flatten() {
+                if !carried.contains(id) {
+                    carried.push(id.clone());
+                }
+            }
+            carried
+        };
+        if !open.is_empty() {
+            memo.l.insert(set.id.to_string(), open);
+        }
+    }
+    let named: BTreeSet<String> = memo.s.values().flat_map(|c| c.k.iter()).chain(memo.l.values().flatten()).cloned().collect();
+    for id in named {
+        match item_of(&id) {
+            Some(item) => {
+                memo.i.insert(id, Kept::of(item));
+            }
+            None => {
+                if let Some(kept) = old.i.get(&id) {
+                    memo.i.insert(id, kept.clone());
+                }
+            }
+        }
+    }
+
+    client.host.log(&format!(
+        "refresh: {}; {} left a set: {} closed, {} gone, {} held for the next run ({} asked by number); {} request(s), {} unchanged",
+        lines.join(", "),
+        fates.len(),
+        counts.closed,
+        counts.gone,
+        counts.held,
+        counts.checked,
+        client.asked,
+        client.unchanged
+    ));
+    client.host.log(&format!("refresh: {}", people.line));
+    if let Some(fault) = &said {
+        client.host.log(&format!("refresh: {}", fault.detail()));
+    }
+    Ok(Refreshed { reply: RefreshReply { contacts: vec![people.set], problem: said.map(|fault| fault.problem()), ..RefreshReply::default() }, tasks, memo: Some(memo.text()), let_go: vec![people::SET_ID.into()] })
+}
+
+// ---------------------------------------------------------------- what went wrong
+
+/// What went wrong, before it is a problem said to Sioul. Its words never hold the token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Fault {
+    SignIn(String),
+    Unreachable(String),
+    Refused(String),
+    Changed(String),
+    Stopped(Stop),
+}
+
+impl Fault {
+    /// A request's outcome that is not what was wanted, about `what`.
+    fn of(got: Got, what: &str) -> Self {
+        match got {
+            Got::Failed(403, said) => Self::Refused(format!("GitHub refused {what}: {said}")),
+            Got::Failed(status, _) if status >= 500 => Self::Unreachable(format!("GitHub answered {status} for {what}")),
+            Got::Failed(status, said) => Self::Changed(format!("GitHub answered {status} for {what}: {said}")),
+            Got::Unanswered(why) => Self::from_refused(&why),
+            _ => Self::Changed(format!("an unexpected answer for {what}")),
+        }
+    }
+
+    /// Sioul's refusal of an ask: the network or a limit means GitHub could not be reached now; anything else, that the extension needs an update.
+    fn from_refused(why: &str) -> Self {
+        let detail = format!("Sioul refused: {why}");
+        match why {
+            "network" | "time" | "keyring" | "count" => Self::Unreachable(detail),
+            _ => Self::Changed(detail),
+        }
+    }
+
+    fn detail(&self) -> String {
+        match self {
+            Self::SignIn(d) | Self::Unreachable(d) | Self::Refused(d) | Self::Changed(d) => d.clone(),
+            Self::Stopped(Stop::Token) => "GitHub refused the access token".into(),
+            Self::Stopped(Stop::Limited(until)) => format!("GitHub's rate limit: nothing asked before {}", sioul_extension::ical::rfc3339(*until)),
+        }
+    }
+
+    fn problem(&self) -> Problem {
+        let kind = match self {
+            Self::SignIn(_) | Self::Stopped(Stop::Token) => ProblemKind::SignIn,
+            Self::Unreachable(_) | Self::Stopped(Stop::Limited(_)) => ProblemKind::Unreachable,
+            Self::Refused(_) => ProblemKind::Refused,
+            Self::Changed(_) => ProblemKind::Changed,
+        };
+        Problem::new(kind, self.detail())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_search_says_issues_or_pull_requests_and_leaves_archives_aside() {
+        for (_, query) in SEARCHES {
+            assert!(query.contains("is:issue") ^ query.contains("is:pr"), "{query}");
+            assert!(query.starts_with("is:open ") && query.ends_with(" archived:false"), "{query}");
+        }
+        let keys: Vec<&str> = SETS.iter().flat_map(|set| set.searches.iter().copied()).collect();
+        assert_eq!(keys, SEARCHES.iter().map(|(key, _)| *key).collect::<Vec<_>>(), "each search behind one set, in the sets' order");
+        assert_eq!(SETS.iter().map(|set| set.id).collect::<Vec<_>>(), ["assigned", "reviews", "authored", "mentioned"], "door-api.md's ids, strongest first");
+        assert_eq!(search_address("is:open is:pr assignee:@me archived:false", 2), "https://api.github.com/search/issues?q=is%3Aopen+is%3Apr+assignee%3A%40me+archived%3Afalse&sort=updated&order=desc&per_page=100&page=2");
+    }
+}
