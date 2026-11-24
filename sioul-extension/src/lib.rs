@@ -31,7 +31,7 @@ pub mod wasm;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub use tasks::{Area, MOST_CALL, MOST_ITEMS, MOST_MEMO, MOST_TASK_SETS, Task, TaskSet, TaskState, Why, memo_weight};
+pub use tasks::{Area, MOST_CALL, MOST_ITEMS, MOST_MEMO, MOST_TASK_SETS, Task, TaskSet, TaskState, Why, memo_weight, real_day};
 
 /// The version of Sioul's interface this crate speaks.
 pub const INTERFACE: i32 = 1;

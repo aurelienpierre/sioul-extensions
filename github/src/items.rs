@@ -101,7 +101,7 @@ pub fn seconds(at: &str) -> Option<i64> {
     }
     let n = |from: usize, to: usize| at.get(from..to)?.parse::<i64>().ok();
     let (year, month, day, hour, minute, second) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if !sioul_extension::real_day(&at[..10]) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
     Some(sioul_extension::ical::days(year, month as u32, day as u32) * 86_400 + hour * 3600 + minute * 60 + second)
@@ -242,6 +242,7 @@ mod tests {
         assert_eq!(someone(&user("octo--dev/x", "User"), None), None);
         assert_eq!(seconds("2026-11-22T10:00:00Z"), Some(1_795_341_600));
         assert_eq!((seconds("2026-11-22T10:00:00+01:00"), seconds("2026-13-22T10:00:00Z"), seconds("")), (None, None, None));
+        assert_eq!((seconds("2026-02-31T10:00:00Z"), seconds("2028-02-29T10:00:00Z").is_some()), (None, true), "a day of the calendar only");
         let task = item.task(Why::Review, &["https://github.com/octo--org/old/issues/3".into(), "https://github.com/octo--org/project/pull/12".into()]);
         assert_eq!(task.also, vec!["https://github.com/octo--org/project/issues/12".to_string(), "https://github.com/octo--org/old/issues/3".to_string()], "the other form, then the old ones, never its own address");
         assert_eq!((task.context.as_str(), task.why, task.area), ("octo--org/project", Some(Why::Review), Some(Area::Work)));

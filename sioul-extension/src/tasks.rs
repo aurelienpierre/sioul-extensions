@@ -148,12 +148,27 @@ pub(crate) fn web_address(text: &str) -> Option<String> {
     (crate::url::https_host(&text).is_some() && !text.contains(char::is_whitespace) && text.chars().count() <= MOST_TEXT).then_some(text)
 }
 
+/// Whether `YYYY-MM-DD` names a day of the calendar (not the 31st of February).
+pub fn real_day(day: &str) -> bool {
+    let n = |from: usize, to: usize| day.get(from..to).and_then(|t| t.parse::<i64>().ok());
+    let (Some(year), Some(month), Some(date)) = (n(0, 4), n(5, 7), n(8, 10)) else { return false };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=last).contains(&date)
+}
+
 /// A day (`2026-11-20`, when `day` is allowed) or an RFC 3339 instant
 /// (`2026-11-20T10:00:00Z`, or with an offset), kept when it reads as one.
 fn moment(text: Option<String>, day: bool) -> Option<String> {
     let text = cleaned(text.as_deref()?, false);
     let bytes = text.as_bytes();
-    let date = bytes.len() >= 10 && bytes[..10].iter().enumerate().all(|(i, b)| if i == 4 || i == 7 { *b == b'-' } else { b.is_ascii_digit() });
+    let date = bytes.len() >= 10 && bytes[..10].iter().enumerate().all(|(i, b)| if i == 4 || i == 7 { *b == b'-' } else { b.is_ascii_digit() }) && real_day(&text[..10]);
     let time = |rest: &[u8]| rest.len() >= 9 && rest[0] == b'T' && rest[3] == b':' && rest[6] == b':' && rest[1..].iter().all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.' | b'Z' | b'+' | b'-')) && matches!(rest.last(), Some(b'Z') | Some(b'0'..=b'9')) && (rest.ends_with(b"Z") || rest[9..].iter().any(|b| matches!(b, b'+' | b'-')));
     let fits = (day && bytes.len() == 10) || (bytes.len() > 10 && bytes.len() <= 35 && time(&bytes[10..]));
     (date && fits).then_some(text)
@@ -367,7 +382,7 @@ mod tests {
         for instant in ["2026-11-30T10:00:00Z", "2026-11-30T10:00:00.5+01:00"] {
             assert_eq!((dated(instant).start.as_deref(), dated(instant).closed.as_deref()), (Some(instant), Some(instant)));
         }
-        for wrong in ["2026-11-30T10:00:00", "2026-11-30T10:00Z", "30/11/2026", "2026-11-30T10:00:00Zjunk"] {
+        for wrong in ["2026-11-30T10:00:00", "2026-11-30T10:00Z", "30/11/2026", "2026-11-30T10:00:00Zjunk", "2026-02-31T10:00:00Z", "2026-02-29", "2026-13-01"] {
             assert_eq!((dated(wrong).start, dated(wrong).closed), (None, None), "{wrong}");
         }
     }
