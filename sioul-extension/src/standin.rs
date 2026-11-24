@@ -34,12 +34,36 @@ pub struct StandIn {
     pub opened: Vec<(String, String)>,
     pub log: Vec<String>,
     pub hidden: Vec<String>,
+    /// The memo Sioul keeps for the extension on this device: handed in each
+    /// [`StandIn::refresh`] call, replaced by the text a reply carries, kept
+    /// when it carries none, forgotten by an empty one.
+    pub memo: Option<String>,
 }
 
 impl StandIn {
     /// A stand-in at `now`, whose web answers nothing (status 0 would not read: every request is refused).
     pub fn new(now: i64) -> Self {
-        Self { now, hosts: Vec::new(), web: Box::new(|_| Answer::new(599, "")), asked: Vec::new(), secret: None, secret_refused: None, sign_in: None, page: None, drawn: 0, opened: Vec::new(), log: Vec::new(), hidden: Vec::new() }
+        Self { now, hosts: Vec::new(), web: Box::new(|_| Answer::new(599, "")), asked: Vec::new(), secret: None, secret_refused: None, sign_in: None, page: None, drawn: 0, opened: Vec::new(), log: Vec::new(), hidden: Vec::new(), memo: None }
+    }
+
+    /// A `refresh` call, run as Sioul's engine runs one: the memo kept is
+    /// handed in (`null` when there is none), and the reply's memo taken as
+    /// Sioul takes it (absent or `null`: kept; a text: in its place; `""`:
+    /// forgotten). A memo past [`crate::MOST_MEMO`] bytes makes the reply
+    /// nonsense to Sioul: the stand-in fails the test. Returns the reply.
+    pub fn refresh<E: crate::Extension>(&mut self, lang: &str) -> Value {
+        let call = json!({ "interface": crate::INTERFACE, "call": "refresh", "lang": lang, "memo": self.memo });
+        let reply: Value = serde_json::from_str(&crate::run::<E>(self, call.to_string().as_bytes())).unwrap_or(Value::Null);
+        match reply.get("memo") {
+            Some(Value::String(memo)) if memo.is_empty() => self.memo = None,
+            Some(Value::String(memo)) => {
+                assert!(memo.len() <= crate::MOST_MEMO, "a memo of {} bytes: Sioul would take nothing of this reply", memo.len());
+                self.memo = Some(memo.clone());
+            }
+            Some(Value::Null) | None => {}
+            Some(other) => panic!("a memo that is not a text: {other}"),
+        }
+        reply
     }
 
     /// Whether a value the extension hid shows in the log.
@@ -155,5 +179,45 @@ impl Host for StandIn {
 
     fn hide(&mut self, values: &[&str]) {
         self.hidden.extend(values.iter().filter(|v| v.len() >= 4).map(|v| v.to_string()));
+    }
+}
+
+/// The entry of extension `id` in a manifest's text (from its `id` line to
+/// the next `[[extension]]`), for tests that check what the manifest says
+/// against what the extension does.
+pub fn manifest_entry(manifest: &str, id: &str) -> Option<String> {
+    let entry = manifest.split(&format!("id = \"{id}\"")).nth(1)?;
+    Some(entry.split("[[extension]]").next().unwrap_or("").to_string())
+}
+
+/// A list of strings of a manifest entry (`hosts`, `credentials`, `brings`), on one line or several.
+pub fn manifest_list(entry: &str, name: &str) -> Vec<String> {
+    let Some(list) = entry.split(&format!("\n{name} = [")).nth(1) else { return Vec::new() };
+    let list = list.split(']').next().unwrap_or("");
+    list.split(',').map(|h| h.trim().trim_matches('"').to_string()).filter(|h| !h.is_empty()).collect()
+}
+
+/// A string of a manifest entry (`version`, `make_token`, `file`).
+pub fn manifest_text(entry: &str, name: &str) -> Option<String> {
+    let line = entry.lines().find(|line| line.starts_with(&format!("{name} = \"")))?;
+    Some(line.split_once('"')?.1.rsplit_once('"')?.0.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_manifest_entry_reads() {
+        let manifest = "format = 1\n\n[[extension]]\nid = \"one\"\nbrings = [\"agenda\"]\nhosts = [\n    \"a.example.org\",\n    \"b.example.org\",\n]\n\n[[extension]]\nid = \"two\"\nversion = \"0.1.0\"\nbrings = [\"tasks\"]\ncredentials = [\"token\"]\nmake_token = \"https://example.org/new?a=1&b=two\"\n";
+        let one = manifest_entry(manifest, "one").unwrap();
+        assert_eq!(manifest_list(&one, "hosts"), vec!["a.example.org", "b.example.org"]);
+        assert_eq!(manifest_list(&one, "credentials"), Vec::<String>::new());
+        assert_eq!(manifest_text(&one, "make_token"), None, "one entry never reads another's");
+        let two = manifest_entry(manifest, "two").unwrap();
+        assert_eq!((manifest_list(&two, "brings"), manifest_list(&two, "credentials")), (vec!["tasks".to_string()], vec!["token".to_string()]));
+        assert_eq!(manifest_text(&two, "make_token").as_deref(), Some("https://example.org/new?a=1&b=two"));
+        assert_eq!(manifest_text(&two, "version").as_deref(), Some("0.1.0"));
+        assert_eq!(manifest_entry(manifest, "three"), None);
     }
 }

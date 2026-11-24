@@ -9,7 +9,8 @@
 //! - **the calls** Sioul makes ([`Extension::sign_in`],
 //!   [`Extension::refresh`]) and their replies ([`SignInReply`],
 //!   [`RefreshReply`], an [`Agenda`], a [`ContactSet`] of [`Contact`]s, a
-//!   [`Problem`]);
+//!   [`Problem`]; [`Refreshed`] for an extension that also hands back a
+//!   [`TaskSet`] of [`Task`]s, or keeps a memo between its runs);
 //! - **what an extension may ask** Sioul, through a [`Host`]: a web request
 //!   ([`Request`], [`Answer`]), its own secret, a sign-in, the time, random
 //!   bytes, a line in its log, values to hide from that log;
@@ -22,6 +23,7 @@
 pub mod ical;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod standin;
+pub mod tasks;
 pub mod url;
 #[cfg(target_arch = "wasm32")]
 #[doc(hidden)]
@@ -29,6 +31,7 @@ pub mod wasm;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub use tasks::{Area, MOST_ITEMS, MOST_MEMO, MOST_TASK_SETS, Task, TaskSet, TaskState, Why};
 
 /// The version of Sioul's interface this crate speaks.
 pub const INTERFACE: i32 = 1;
@@ -184,6 +187,11 @@ pub struct Call {
     /// (a refresh token), never the password.
     #[serde(default)]
     pub credentials: Option<Credentials>,
+    /// On a `refresh` call: the memo the extension handed back with its last
+    /// reply on this device ([`RefreshReply::memo`]), as it was; none on a
+    /// first run, after Remove, or when it handed none back.
+    #[serde(default)]
+    pub memo: Option<String>,
 }
 
 impl Call {
@@ -195,8 +203,8 @@ impl Call {
 
 /// The credential values a `sign-in` call may carry, each under its fixed
 /// kind (login-core-design.md's closed set: `email`, `username`, `password`,
-/// `server`, `one-time-code`, `web-address`). Only the kinds the signed
-/// manifest declares are ever filled.
+/// `server`, `one-time-code`, `web-address`, `token`). Only the kinds the
+/// signed manifest declares are ever filled.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 pub struct Credentials {
     #[serde(default)]
@@ -213,6 +221,12 @@ pub struct Credentials {
     /// masked in Sioul's form, hidden from the log like every value.
     #[serde(default, rename = "web-address")]
     pub web_address: Option<String>,
+    /// An access token the person pastes (a service's personal access
+    /// token): masked in Sioul's form as a password is, hidden from the log.
+    /// A manifest that asks for it may name `make_token`, the service's page
+    /// that makes one, which Sioul's form opens in the system's browser.
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 /// One thing the person may choose before a sign-in (a platform, a school).
@@ -332,6 +346,8 @@ pub const MOST_VALUES: usize = 8;
 /// characters at most once cleaned: past either, Sioul refuses the whole reply
 /// ([`ical::Event::categories`] keeps within them).
 pub const MOST_CATEGORIES: usize = 16;
+/// The most addresses of public pages (`profiles`) a person holds.
+pub const MOST_PROFILES: usize = 4;
 
 /// A set of contacts handed back (a business's clients). Sioul writes its
 /// people into the address book the person chooses for it in Settings ▸
@@ -386,6 +402,13 @@ pub struct Contact {
     /// card that has none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// The addresses of the person's public pages (a profile on the
+    /// service), `https`, [`MOST_PROFILES`] at most: each written as a `URL`
+    /// on a card Sioul makes, added to a bound card that lacks it, and proof
+    /// that binds the person to a card holding it (after a number and an
+    /// e-mail address, and only a card no other person of the extension holds).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<String>,
 }
 
 /// A mark that turns a line around (U+202E and its kin), which Sioul takes out.
@@ -415,6 +438,8 @@ impl Contact {
     /// family names, the organisation, the note) cut to its bound; a number
     /// or an address longer than [`MOST_TEXT`] left out (a cut one is
     /// another), as is an empty one, the first [`MOST_VALUES`] of each kept.
+    /// A profile's address that is not `https`, holds a space or passes
+    /// [`MOST_TEXT`] is left out, as is one twice; the first [`MOST_PROFILES`] kept.
     /// None when the id or the name is empty once cleaned, or the id longer
     /// than its bound (a cut id could be another person's).
     pub fn bounded(self) -> Option<Self> {
@@ -433,6 +458,15 @@ impl Contact {
             emails: values(self.emails),
             org: cut(&self.org, MOST_TEXT, false),
             note: cut(&self.note, MOST_NOTE, true),
+            profiles: {
+                let mut kept: Vec<String> = Vec::new();
+                for page in self.profiles.iter().filter_map(|page| tasks::web_address(page)) {
+                    if !kept.contains(&page) && kept.len() < MOST_PROFILES {
+                        kept.push(page);
+                    }
+                }
+                kept
+            },
         })
     }
 }
@@ -456,12 +490,75 @@ impl RefreshReply {
     }
 }
 
+/// The whole reply to a `refresh` call, for an extension that also hands
+/// back sets of tasks, keeps a memo, or hands sets of contacts whose people
+/// do not come back once deleted: a [`RefreshReply`]'s keys, and beside them
+/// `tasks` and `memo` (each left out of the JSON when there is none), and
+/// `let_go: true` on each set of contacts [`Refreshed::let_go`] names.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Refreshed {
+    pub reply: RefreshReply,
+    /// Only for an extension whose manifest says it brings `tasks`;
+    /// [`MOST_TASK_SETS`] at most.
+    pub tasks: Vec<TaskSet>,
+    /// What the extension keeps between its runs on this device (validators
+    /// of answers, what it listed last, the day of its last full read): Sioul
+    /// keeps it on this device only, never shares, sends nor logs it, and
+    /// hands it back in the next `refresh` call ([`Call::memo`]). A text
+    /// replaces the one kept, `""` forgets it, none leaves it as it is (a
+    /// reply with only a problem loses nothing). [`MOST_MEMO`] bytes at most:
+    /// past that, Sioul takes nothing of the reply. Not a secret: a token
+    /// stays in the secret.
+    pub memo: Option<String>,
+    /// The ids of the sets of contacts (in `reply.contacts`) made of people
+    /// the person did not choose (strangers' public activity): a card of such
+    /// a set that the person deletes does not come back. Sioul's other sets
+    /// (a business's clients) say nothing of it, and a deleted card comes
+    /// back while the service still has its person.
+    pub let_go: Vec<String>,
+}
+
+impl Serialize for Refreshed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        let mut reply = serde_json::to_value(&self.reply).map_err(S::Error::custom)?;
+        if let Some(sets) = reply.get_mut("contacts").and_then(Value::as_array_mut) {
+            for set in sets.iter_mut().filter(|set| set["id"].as_str().is_some_and(|id| self.let_go.iter().any(|named| named == id))) {
+                set["let_go"] = Value::Bool(true);
+            }
+        }
+        if !self.tasks.is_empty() {
+            reply["tasks"] = serde_json::to_value(&self.tasks).map_err(S::Error::custom)?;
+        }
+        if let Some(memo) = &self.memo {
+            reply["memo"] = Value::String(memo.clone());
+        }
+        reply.serialize(serializer)
+    }
+}
+
+impl Refreshed {
+    pub fn problem(kind: ProblemKind, detail: impl Into<String>) -> Self {
+        Self { reply: RefreshReply::problem(kind, detail), ..Self::default() }
+    }
+}
+
 /// An extension: what it does for each call. Its file exports it with [`export!`].
 pub trait Extension {
     /// The person pressed Sign in…
     fn sign_in(host: &mut dyn Host, call: &Call) -> SignInReply;
-    /// Sioul wants the extension's data now.
-    fn refresh(host: &mut dyn Host, call: &Call) -> RefreshReply;
+    /// Sioul wants the extension's data now: its agendas and contacts. By
+    /// default none (an extension that brings tasks answers
+    /// [`Extension::refreshed`] instead).
+    fn refresh(_host: &mut dyn Host, _call: &Call) -> RefreshReply {
+        RefreshReply::default()
+    }
+    /// The whole reply to `refresh`, what Sioul is handed: by default
+    /// [`Extension::refresh`]'s, with no tasks and nothing said of the memo.
+    /// An extension that brings tasks, or keeps a memo, answers this.
+    fn refreshed(host: &mut dyn Host, call: &Call) -> Refreshed {
+        Refreshed { reply: Self::refresh(host, call), ..Refreshed::default() }
+    }
 }
 
 /// One call, as JSON text in and out: what the module's export runs, and
@@ -473,7 +570,7 @@ pub fn run<E: Extension>(host: &mut dyn Host, call: &[u8]) -> String {
         Ok(call) if call.interface != INTERFACE => json!({ "problem": Problem::new(ProblemKind::Changed, format!("interface {} asked, {INTERFACE} spoken", call.interface)) }),
         Ok(call) => match call.call.as_str() {
             "sign-in" => E::sign_in(host, &call).to_json(),
-            "refresh" => serde_json::to_value(E::refresh(host, &call)).unwrap_or(Value::Null),
+            "refresh" => serde_json::to_value(E::refreshed(host, &call)).unwrap_or(Value::Null),
             other => json!({ "problem": Problem::new(ProblemKind::Changed, format!("an unknown call: {other}")) }),
         },
     };
@@ -601,6 +698,7 @@ mod tests {
             emails: vec!["marie@example.org".into()],
             org: "Exemple SARL".into(),
             note: "Prefers mornings.".into(),
+            profiles: Vec::new(),
         };
         let jean = Contact { id: "client-42".into(), name: "Jean Exemple".into(), ..Contact::default() };
         let reply = RefreshReply { contacts: vec![ContactSet { id: "clients".into(), name: "Clients".into(), people: vec![marie, jean] }], ..RefreshReply::default() };
@@ -649,9 +747,11 @@ mod tests {
             emails: vec!["m".repeat(MOST_TEXT + 1), "marie@example.org\r\n".into()],
             org: String::new(),
             note: format!("Line one\r\nLine two\n{}", "n".repeat(MOST_NOTE)),
+            profiles: vec!["https://github.com/octo-dev".into(), "http://github.com/octo-dev".into(), "https://github.com/octo-dev".into(), "https://github.com/a b".into(), "https://example.org/1".into(), "https://example.org/2".into(), "https://example.org/3".into(), "https://example.org/4".into()],
         }
         .bounded()
         .unwrap();
+        assert_eq!(person.profiles, ["https://github.com/octo-dev", "https://example.org/1", "https://example.org/2", "https://example.org/3"], "https only, no space, once, four at most");
         assert_eq!(person.id, "C-1", "cleaned, trimmed, never cut");
         assert!(person.name.starts_with("Marie é") && person.name.chars().count() == MOST_TEXT, "a long name is cut: {}", person.name.chars().count());
         assert_eq!(person.given.chars().count(), MOST_TEXT);
@@ -699,5 +799,42 @@ mod tests {
         assert_eq!(credentials.email.as_deref(), Some("a@b.org"));
         let unlinked: Call = serde_json::from_str(r#"{"interface":1,"call":"sign-in","credentials":{"web_address":"x"}}"#).unwrap();
         assert_eq!(unlinked.credentials.unwrap().web_address, None, "only the kebab key is the contract");
+        // A token alone, as the move from Sioul's own connector hands it too.
+        let token: Call = serde_json::from_str(r#"{"interface":1,"call":"sign-in","lang":"en","choice":null,"credentials":{"token":"invented-token"}}"#).unwrap();
+        assert_eq!((token.credentials.unwrap().token.as_deref(), token.memo), (Some("invented-token"), None), "a sign-in never carries the memo");
+    }
+
+    #[test]
+    fn a_refresh_carries_the_memo_and_sioul_keeps_it_as_said() {
+        // The call's memo: a text, null on a first run, absent from an older Sioul.
+        let call: Call = serde_json::from_str(r#"{"interface":1,"call":"refresh","lang":"en","memo":"{\"v\":1}"}"#).unwrap();
+        assert_eq!(call.memo.as_deref(), Some(r#"{"v":1}"#));
+        for first in [r#"{"interface":1,"call":"refresh","lang":"en","memo":null}"#, r#"{"interface":1,"call":"refresh"}"#] {
+            assert_eq!(serde_json::from_str::<Call>(first).unwrap().memo, None);
+        }
+
+        /// Hands back what the call carried, as the memo said to hand back next.
+        struct Memo;
+        impl Extension for Memo {
+            fn sign_in(_: &mut dyn Host, _: &Call) -> SignInReply {
+                SignInReply::SignedIn
+            }
+            fn refreshed(_: &mut dyn Host, call: &Call) -> Refreshed {
+                let memo = match call.memo.as_deref() {
+                    None => Some("1".to_string()),
+                    Some("1") => None,
+                    Some(_) => Some(String::new()),
+                };
+                Refreshed { memo, ..Refreshed::default() }
+            }
+        }
+        let mut host = standin::StandIn::new(1_795_046_400);
+        host.refresh::<Memo>("en");
+        assert_eq!(host.memo.as_deref(), Some("1"), "a text is kept");
+        host.refresh::<Memo>("en");
+        assert_eq!(host.memo.as_deref(), Some("1"), "no memo in the reply: the one kept stays");
+        host.memo = Some("2".into());
+        host.refresh::<Memo>("en");
+        assert_eq!(host.memo, None, "an empty memo forgets it");
     }
 }
