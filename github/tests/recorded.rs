@@ -606,8 +606,8 @@ fn a_first_run_hands_four_sets_strongest_first_each_item_with_its_addresses() {
     );
     let pull = item(&reply, "reviews", "7000020");
     assert_eq!((pull["address"].as_str(), pull["also"][0].as_str(), pull["why"].as_str()), (Some("https://github.com/octo--org/tools/pull/20"), Some("https://github.com/octo--org/tools/issues/20"), Some("review")));
-    // Seven searches, nothing else; each item's address is GitHub's own html_url.
-    assert_eq!((about_tasks(&host).len(), searches(&host)), (7, 7), "{:?}", host.asked.iter().map(|r| &r.url).collect::<Vec<_>>());
+    // Seven searches, and a first run's three of what closed; each item's address is GitHub's own html_url.
+    assert_eq!((about_tasks(&host).len(), searches(&host)), (10, 10), "{:?}", host.asked.iter().map(|r| &r.url).collect::<Vec<_>>());
     for i in &hub.borrow().issues {
         assert!(reply["tasks"].to_string().contains(&format!("\"address\":\"{}\"", i.json()["html_url"].as_str().unwrap())), "{}", i.page());
     }
@@ -1134,8 +1134,9 @@ fn only_the_sets_brought_are_asked_every_set_is_still_handed() {
     signed_in(&mut host);
     host.brought = Some(vec!["assigned".into(), "people".into()]);
     let reply = host.refresh::<GitHub>("en");
-    assert_eq!(searches(&host), 2);
-    assert!(host.asked.iter().filter(|r| r.url.contains("/search/")).all(|r| r.url.contains("assignee")));
+    let open: Vec<String> = host.asked.iter().filter(|r| r.url.contains("/search/") && r.url.contains("is%3Aopen")).map(|r| url::query_value(&r.url, "q").unwrap()).collect();
+    assert_eq!(open, ["is:open is:issue assignee:@me archived:false", "is:open is:pr assignee:@me archived:false"]);
+    assert!(!host.asked.iter().any(|r| r.url.contains("user-review-requested")), "not even a first run's search of closed reviews");
     let sets: Vec<(&str, usize, bool)> = reply["tasks"].as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap(), s["items"].as_array().unwrap().len(), s["whole"].as_bool().unwrap())).collect();
     assert_eq!(sets, [("assigned", 3, true), ("reviews", 0, false), ("authored", 0, false), ("mentioned", 0, false)], "every set handed, its line shown; nothing let go of those not brought");
     assert_eq!(people(&reply), ["9990004", "9990002"], "the commenter and the reporter of the assigned threads, not the reviewer of a review");
@@ -1144,10 +1145,9 @@ fn only_the_sets_brought_are_asked_every_set_is_still_handed() {
     assert_eq!(memo["l"].as_object().unwrap().keys().collect::<Vec<_>>(), ["assigned"]);
     // No address book for the people: not one request about them, the set still handed, empty.
     host.brought = Some(vec!["assigned".into()]);
-    host.memo = None;
     host.asked.clear();
     let reply = host.refresh::<GitHub>("en");
-    assert_eq!(host.asked.len(), 2);
+    assert_eq!(host.asked.len(), 2, "the two searches; no first run's closures, no people");
     assert_eq!((reply["contacts"][0]["id"].as_str(), people(&reply).len()), (Some("people"), 0));
     // Nothing brought at all: nothing asked, nothing said.
     host.brought = Some(Vec::new());
@@ -1216,4 +1216,43 @@ fn a_thread_goes_on_to_just_before_the_first_comment_of_someone_still_waiting() 
     }
     assert_eq!(handed.iter().filter(|id| id.starts_with("9994")).count(), 120, "everyone, over the runs");
     assert_eq!(sinces, ["2025-11-22T10:00:00Z", "2026-11-12T09:59:59Z"], "twelve months back, then from just before the first comment of someone who waited; then nothing more to read");
+}
+
+#[test]
+fn a_first_run_hands_what_closed_in_ninety_days_so_that_no_task_of_a_completed_issue_is_let_go() {
+    // The move from Sioul's own connector: no memo. Meanwhile #12 was completed, #13 merged, a review's #20 closed
+    // unmerged; #50, assigned once, closed four months ago; #60 closed but never the account's.
+    let hub = usual();
+    {
+        let mut hub = hub.borrow_mut();
+        issue_mut(&mut hub, 7_000_012).closed(Some("completed"), false, 3 * DAY);
+        issue_mut(&mut hub, 7_000_013).closed(None, true, 4 * DAY);
+        issue_mut(&mut hub, 7_000_020).closed(None, false, 5 * DAY);
+        let mut old = issue(7_000_050, "octo--org/project", 50, false).assigned();
+        old.closed(Some("completed"), false, 120 * DAY);
+        hub.issues.push(old);
+        let mut other = issue(7_000_060, "octo--org/project", 60, false);
+        other.closed(Some("completed"), false, DAY);
+        hub.issues.push(other);
+    }
+    let mut host = stand_in(&hub);
+    signed_in(&mut host);
+    let reply = host.refresh::<GitHub>("en");
+    let closures: Vec<String> = host.asked.iter().filter(|r| r.url.contains("is%3Aclosed")).map(|r| url::query_value(&r.url, "q").unwrap()).collect();
+    assert_eq!(closures, ["is:closed is:issue involves:@me archived:false updated:>=2026-08-24", "is:closed is:pr involves:@me archived:false updated:>=2026-08-24", "is:closed is:pr user-review-requested:@me archived:false updated:>=2026-08-24"]);
+    for set_id in ["assigned", "reviews", "authored", "mentioned"] {
+        let done = item(&reply, set_id, "7000012");
+        assert_eq!((done["state"].as_str(), done["why"].as_str(), done["also"][0].as_str()), (Some("done"), Some("assigned"), Some("https://github.com/octo--org/project/pull/12")), "in every set brought, with its addresses");
+        assert_eq!(item(&reply, set_id, "7000013")["state"], "done");
+        assert_eq!((item(&reply, set_id, "7000020")["state"].as_str(), item(&reply, set_id, "7000020")["why"].as_str()), (Some("dropped"), Some("review")));
+        assert!(!ids(&reply, set_id).contains(&"7000050".to_string()), "closed more than ninety days ago");
+        assert!(!ids(&reply, set_id).contains(&"7000060".to_string()), "never the account's");
+    }
+    // Their threads are not read for people.
+    assert!(!host.asked.iter().any(|r| r.url.contains("/issues/12/comments") || r.url.contains("/pulls/20/reviews")));
+    // A second run does not search ninety days back again, and hands them no more.
+    host.asked.clear();
+    let again = host.refresh::<GitHub>("en");
+    assert!(!host.asked.iter().any(|r| r.url.contains("is%3Aclosed")));
+    assert!(!ids(&again, "assigned").contains(&"7000012".to_string()));
 }

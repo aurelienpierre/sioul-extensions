@@ -33,6 +33,12 @@
 //!    (the search may lag); otherwise, or no longer shown (404, 410, 403),
 //!    it is left out, and Sioul lets its task go. A transferred issue (301)
 //!    is followed once, and handed with its old addresses to bind by.
+//!    A first run (no memo: the move from Sioul's own connector, a new
+//!    device, a memo lost or of another form) cannot know what left: it
+//!    searches what closed in the last ninety days (involving you, and pull
+//!    requests whose review was asked of you) and hands it closed in every
+//!    set brought, so that a task already made of it learns it closed rather
+//!    than being let go as gone; Sioul makes no task of a closed item.
 //! 4. **The people of these threads** ([`people`]): who opened, commented on
 //!    or reviewed them in the last twelve months, as one set of contacts.
 //! 5. **GitHub's limits**: the requests one after the other; a stop at
@@ -67,6 +73,9 @@ const KEPT_BYTES: usize = 2400;
 const SETTLED: i64 = 3600;
 /// The most items asked for by their number in one run.
 const MOST_CHECKS: usize = 20;
+/// How far back a first run looks for what closed, and in how many pages a search.
+const FIRST_DAYS: i64 = 90;
+const FIRST_PAGES: usize = 3;
 /// A search's page, and the most pages GitHub gives (1,000 items).
 const PAGE: usize = 100;
 const MOST_PAGES: usize = 10;
@@ -168,7 +177,7 @@ impl Extension for GitHub {
             return Refreshed::problem(ProblemKind::Unreachable, "GitHub asked to wait");
         }
         let mut client = Client::new(host, account.t.clone());
-        match read(&mut client, &old, now, call) {
+        match read(&mut client, &old, now, call, &account.l) {
             Ok(refreshed) => refreshed,
             Err(stop) => {
                 let fault = Fault::Stopped(stop);
@@ -331,7 +340,7 @@ struct Counts {
     held: usize,
 }
 
-fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refreshed, Stop> {
+fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> Result<Refreshed, Stop> {
     let french = call.french();
     // 1. The searches of the sets brought, strongest first.
     let mut data: BTreeMap<String, Item> = BTreeMap::new();
@@ -419,6 +428,41 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
         fates.insert(id.clone(), check(client, kept, &listed, now)?);
     }
 
+    // 2c. A first run: what closed in the last ninety days, closed, in every set brought, with why it was yours.
+    let mut first: BTreeMap<String, (Item, Why)> = BTreeMap::new();
+    // (No full read and nothing listed: no earlier run left a memo. A run whose searches were not all read in full still lists what it found, so this is asked once.)
+    if old.f == 0 && old.l.is_empty() && asked > 0 {
+        let since = &sioul_extension::ical::rfc3339(now - FIRST_DAYS * 86_400)[..10];
+        let reviews_brought = call.brings("reviews");
+        let queries = [
+            (format!("is:closed is:issue involves:@me archived:false updated:>={since}"), true, false),
+            (format!("is:closed is:pr involves:@me archived:false updated:>={since}"), true, false),
+            (format!("is:closed is:pr user-review-requested:@me archived:false updated:>={since}"), reviews_brought, true),
+        ];
+        for (query, wanted, review) in queries {
+            if !wanted {
+                continue;
+            }
+            if let Searched::Fresh { items, .. } = search(client, &query, FIRST_PAGES)? {
+                for item in items.into_iter().filter(|item| item.state != TaskState::Open && !data.contains_key(&item.id)) {
+                    let why = if item.assigned.iter().any(|one| one.eq_ignore_ascii_case(login)) {
+                        Why::Assigned
+                    } else if review {
+                        Why::Review
+                    } else if item.author.as_ref().is_some_and(|author| author.id == old.a) {
+                        Why::Authored
+                    } else {
+                        Why::Mentioned
+                    };
+                    let entry = first.entry(item.id.clone()).or_insert((item, why));
+                    if items::strength(why) < items::strength(entry.1) {
+                        entry.1 = why;
+                    }
+                }
+            }
+        }
+    }
+
     // 3. The sets: what each found, and what left it handed as it is now.
     let mut also: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut members: Vec<(Vec<String>, bool)> = Vec::new();
@@ -445,6 +489,14 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
                 Fate::Gone => {}
             }
         }
+        if call.brings(set.id) {
+            for (id, (item, _)) in &first {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+                handed.entry(id.clone()).or_insert_with(|| item.clone());
+            }
+        }
         members.push((ids, whole));
     }
     for fate in fates.values() {
@@ -465,6 +517,10 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
             }
         }
     }
+    // What a first run found closed is in every set brought: its reason is its own.
+    for (id, (_, own)) in &first {
+        why.insert(id, *own);
+    }
     let item_of = |id: &String| handed.get(id).or_else(|| data.get(id));
     let mut tasks = Vec::new();
     let mut lines = Vec::new();
@@ -482,7 +538,8 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
             *sets_of.entry(id).or_default() |= 1 << index;
         }
     }
-    let threads: Vec<people::Thread> = sets_of.iter().filter_map(|(id, sets)| item_of(id).map(|item| people::Thread { item, sets: *sets })).collect();
+    // Not the threads a first run found closed: those only tell their tasks they closed.
+    let threads: Vec<people::Thread> = sets_of.iter().filter(|(id, _)| !first.contains_key(**id)).filter_map(|(id, sets)| item_of(id).map(|item| people::Thread { item, sets: *sets })).collect();
     let set_ids: Vec<&str> = SETS.iter().map(|set| set.id).collect();
     let people_read: BTreeMap<String, i64> = old.i.iter().filter(|(_, at)| at.c != 0).map(|(id, at)| (id.clone(), at.c)).collect();
     let people = if call.brings(people::SET_ID) { people::read(client, &threads, &people_read, &old.p, old.a, now, &set_ids, french)? } else { people::Outcome::none(french) };
@@ -536,8 +593,9 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
     }
 
     client.host.log(&format!(
-        "refresh: {}; {} left a set: {} closed, {} gone, {} held for the next run ({} asked by number); {} request(s), {} of them searches",
+        "refresh: {}; {} closed in the last {FIRST_DAYS} days (a first run); {} left a set: {} closed, {} gone, {} held for the next run ({} asked by number); {} request(s), {} of them searches",
         lines.join(", "),
+        first.len(),
         fates.len(),
         counts.closed,
         counts.gone,
