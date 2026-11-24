@@ -356,6 +356,50 @@ the project inside the lawful zone.
 
 ---
 
+## 6. A service with a public API: GitHub
+
+The GitHub extension does not rest on the interoperability exception above: it studies nothing and
+reconstructs nothing. It is a client of GitHub's own public REST API, used as GitHub documents it,
+with an access token the account holder makes for it on GitHub and pastes into Sioul. Its footing is
+GitHub's own terms, and the extension is built to keep them:
+
+- **The API Terms** (GitHub Terms of Service, section H) apply *"when using any of GitHub's APIs
+  (Application Programming Interface), including use of the API through a third party product that
+  accesses GitHub."* They warn that *"Abuse or excessively frequent requests to GitHub via the API may
+  result in the temporary or permanent suspension of your Account's access to the API"*, and that *"You
+  may not share API tokens to exceed GitHub's rate limitations."* The extension makes its requests one
+  after the other, asks with the validator of each last answer (an unchanged answer does not count
+  against the rate limit), bounds each refresh (thirty searches and ninety-five requests at most), and
+  stops at GitHub's rate limit until the time GitHub gives. Each person uses their own token; none is
+  shared.
+- **Read only, and the least rights.** Every request is a `GET`. The token Sioul helps make holds three
+  rights, all read-only (Issues, Pull requests, Metadata), on the repositories the account holder
+  chooses. GitHub's notifications are not read: GitHub opens them only to a classic token, whose rights
+  also write.
+- **Information usage.** GitHub's Acceptable Use Policies (section 7) say that *"Scraping does not refer
+  to the collection of information through our API"*; the same policies forbid using information from
+  the service for spamming, and section 8 says that *"Misuse of personal information is prohibited."* The
+  tasks this extension brings are the account holder's own work items, used for that work alone.
+- **The people of the account holder's threads.** The extension also brings, as contacts, the people who
+  opened, commented on or reviewed the account holder's own issues and pull requests in the last twelve
+  months. Section 8 of the Acceptable Use Policies binds whoever keeps such information to *"only use that
+  personal information for the purpose for which that User has authorized it"*, to *"reasonably secure"* it,
+  and to *"respond promptly to complaints, removal requests, and "do not contact" requests"*. The extension
+  keeps to the narrowest reading of what those people chose to make public: the name, company and e-mail
+  address *of their public profile* (never an address GitHub keeps private behind `noreply`, never the
+  address a person gave Git to sign a commit), and the profile's own address; nothing they wrote, no
+  picture, no biography, no location. It never reaches beyond the account holder's own threads, never
+  takes a bot or an imported account, stops at 2,000 people, and lets a card the account holder deletes
+  stay deleted, so that a removal request is honoured once. Under the GDPR, the account holder keeping
+  these cards for professional work is the controller (the household exemption of Article 2(2)(c) covers
+  only a *"purely personal or household activity"*): the minimisation and storage limitation of Article 5(1)(c)
+  and (e) are what the narrow fields and a separate address book serve. Whether the information duty of
+  Article 14 applies to someone keeping, in their own address book, the names of those who wrote in their
+  own threads, or is relieved by Article 14(5)(b) (impossibility or disproportionate effort), is not
+  settled by any text read for this document; it is stated here as open.
+
+---
+
 ## Sources
 
 Primary and authoritative texts, by their canonical EUR-Lex, Légifrance and CURIA permalinks:
@@ -378,6 +422,11 @@ Primary and authoritative texts, by their canonical EUR-Lex, Légifrance and CUR
 - C-128/11 UsedSoft v Oracle: https://curia.europa.eu/juris/documents.jsf?num=C-128/11
 - C-355/12 Nintendo v PC Box: https://curia.europa.eu/juris/documents.jsf?num=C-355/12
 - C-30/14 Ryanair v PR Aviation: https://curia.europa.eu/juris/documents.jsf?num=C-30/14
+
+**GitHub's terms**
+- GitHub Terms of Service, section H "API Terms": https://docs.github.com/en/site-policy/github-terms/github-terms-of-service
+- GitHub Acceptable Use Policies, sections 7 and 8: https://docs.github.com/en/site-policy/acceptable-use-policies/github-acceptable-use-policies
+- Rate limits for the REST API: https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
 
 **United States (context only)**
 - Van Buren v. United States, 593 U.S. 374 (2021): https://www.law.cornell.edu/supremecourt/text/19-783
