@@ -42,12 +42,15 @@ pub struct StandIn {
     /// [`StandIn::refresh`] call as `brought`; none: the key is left out, as
     /// an older Sioul does.
     pub brought: Option<Vec<String>>,
+    /// Seconds each web request takes: `now` moves on by that much after
+    /// each answer (a slow line, for an extension's own time budget).
+    pub tick: i64,
 }
 
 impl StandIn {
     /// A stand-in at `now`, whose web answers nothing (status 0 would not read: every request is refused).
     pub fn new(now: i64) -> Self {
-        Self { now, hosts: Vec::new(), web: Box::new(|_| Answer::new(599, "")), asked: Vec::new(), secret: None, secret_refused: None, sign_in: None, page: None, drawn: 0, opened: Vec::new(), log: Vec::new(), hidden: Vec::new(), memo: None, brought: None }
+        Self { now, hosts: Vec::new(), web: Box::new(|_| Answer::new(599, "")), asked: Vec::new(), secret: None, secret_refused: None, sign_in: None, page: None, drawn: 0, opened: Vec::new(), log: Vec::new(), hidden: Vec::new(), memo: None, brought: None, tick: 0 }
     }
 
     /// A `refresh` call, run as Sioul's engine runs one: the memo kept is
@@ -120,6 +123,7 @@ impl Host for StandIn {
         }
         let answer = (self.web)(&request);
         self.asked.push(request);
+        self.now += self.tick;
         let headers: Vec<[String; 2]> = answer.headers.iter().map(|(n, v)| [n.to_ascii_lowercase(), v.clone()]).collect();
         forms::web_answer(&json!({ "status": answer.status, "headers": headers, "body": answer.body }))
     }

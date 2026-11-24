@@ -45,10 +45,13 @@
 //!    than being let go as gone; Sioul makes no task of a closed item.
 //! 4. **The people of these threads** ([`people`]): who opened, commented on
 //!    or reviewed them in the last twelve months, as one set of contacts.
-//! 5. **GitHub's limits**: the requests one after the other; a stop at
+//! 5. **GitHub's limits**: the requests one after the other; after
 //!    `x-ratelimit-remaining: 0`, `retry-after` or a refusal that names the
-//!    rate limit, with the problem `unreachable`, no task handed, and the
-//!    memo saying when GitHub may be asked again (no request before then).
+//!    rate limit, nothing more is asked; what was read is handed (a set not
+//!    read in full is not whole), the memo says when GitHub may be asked
+//!    again (no request before then), and the problem `unreachable` is said
+//!    when a search could not be read. No request about tasks after three
+//!    and a half minutes of a call, none about people after two.
 
 mod api;
 mod items;
@@ -237,6 +240,10 @@ fn search(client: &mut Client, query: &str, pages: usize) -> Result<Searched, St
     let mut whole = true;
     for page in 1..=pages {
         if !client.may_ask(true) {
+            // Not even asked (the run's bounds, its time, GitHub's limit): not read.
+            if page == 1 {
+                return Ok(Searched::Failed(None));
+            }
             whole = false;
             break;
         }
@@ -283,6 +290,7 @@ fn search(client: &mut Client, query: &str, pages: usize) -> Result<Searched, St
                     Got::Unchanged => "an answer 304, which nothing asked for".into(),
                     Got::Moved(_) => "a redirect".into(),
                     Got::Missing => "GitHub answered 404".into(),
+                    Got::Limited => "GitHub's rate limit".into(),
                     Got::Fresh(..) => "an answer that does not read".into(),
                 };
                 client.host.log(&format!("refresh: a search not read ({query}): {}", why.trim()));
@@ -456,8 +464,9 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
 
     // 2c. A first run: what closed in the last ninety days, closed, in every set brought, with why it was yours.
     let mut first: BTreeMap<String, (Item, Why)> = BTreeMap::new();
-    // (No full read and nothing listed: no earlier run left a memo. A run whose searches were not all read in full still lists what it found, so this is asked once.)
-    if old.f == 0 && old.l.is_empty() && asked > 0 {
+    // Until one run has read it (the memo's `d`), whatever else that run could read.
+    let mut first_read = old.d;
+    if !old.d && asked > 0 {
         let since = &sioul_extension::ical::rfc3339(now - FIRST_DAYS * 86_400)[..10];
         let reviews_brought = call.brings("reviews");
         let queries = [
@@ -465,11 +474,14 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
             (format!("is:closed is:pr involves:@me archived:false updated:>={since}"), true, false),
             (format!("is:closed is:pr user-review-requested:@me archived:false updated:>={since}"), reviews_brought, true),
         ];
+        first_read = true;
         for (query, wanted, review) in queries {
             if !wanted {
                 continue;
             }
-            if let Searched::Fresh { items, .. } = search(client, &query, FIRST_PAGES)? {
+            let searched = search(client, &query, FIRST_PAGES)?;
+            first_read &= matches!(searched, Searched::Fresh { .. });
+            if let Searched::Fresh { items, .. } = searched {
                 for item in items.into_iter().filter(|item| item.state != TaskState::Open && !data.contains_key(&item.id)) {
                     let why = if item.assigned.iter().any(|one| one.eq_ignore_ascii_case(login)) {
                         Why::Assigned
@@ -571,7 +583,7 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
     let people = if call.brings(people::SET_ID) { people::read(client, &threads, &people_read, &old.p, old.a, now, &set_ids, french)? } else { people::Outcome::none(french) };
 
     // 5. The memo: each set's ids handed open, where each is, and when its people and each profile were read.
-    let mut memo = Memo { f: if asked > 0 && complete.len() == asked { now } else { old.f }, w: 0, p: old.p.clone(), ..Memo::fresh(old.a) };
+    let mut memo = Memo { f: if asked > 0 && complete.len() == asked { now } else { old.f }, w: 0, d: first_read, p: old.p.clone(), ..Memo::fresh(old.a) };
     for id in &people.asked {
         memo.p.insert(id.clone(), now.div_euclid(86_400));
     }
@@ -630,6 +642,14 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
         client.asked,
         client.searched
     ));
+    if let Some(until) = client.limited {
+        memo.w = until;
+        // Said when a search of the sets brought could not be read; otherwise the log is enough.
+        if complete.len() < asked {
+            said = said.or(Some(Fault::Stopped(Stop::Limited(until))));
+        }
+        client.host.log(&format!("refresh: GitHub's rate limit met after {} request(s): nothing asked before {}", client.asked, sioul_extension::ical::rfc3339(until)));
+    }
     client.host.log(&format!("refresh: {}", people.line));
     if let Some(fault) = &said {
         client.host.log(&format!("refresh: {}", fault.detail()));
@@ -657,6 +677,7 @@ impl Fault {
             Got::Failed(status, _) if status >= 500 => Self::Unreachable(format!("GitHub answered {status} for {what}")),
             Got::Failed(status, said) => Self::Changed(format!("GitHub answered {status} for {what}: {said}")),
             Got::Unanswered(why) => Self::from_refused(&why),
+            Got::Limited => Self::Unreachable(format!("GitHub's rate limit refused {what}")),
             _ => Self::Changed(format!("an unexpected answer for {what}")),
         }
     }

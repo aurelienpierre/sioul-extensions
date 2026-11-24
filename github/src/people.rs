@@ -149,7 +149,7 @@ enum Paged {
 fn pages(client: &mut Client, base: &str, query: &[(&str, &str)], key: &str, mut note: impl FnMut(Someone, i64)) -> Result<Paged, Stop> {
     let mut last = None;
     for page in 1..=MOST_PAGES {
-        if !client.may_ask(false) {
+        if !client.may_ask_people() {
             return Ok(Paged::Failed(last));
         }
         let page_text = page.to_string();
@@ -269,7 +269,7 @@ pub fn read(client: &mut Client, threads: &[Thread], read: &BTreeMap<String, i64
             }
             known += 1;
         }
-        let got = if client.may_ask(false) { Some(client.get(&format!("{API}/users/{}", seen.login), false)?) } else { None };
+        let got = if client.may_ask_people() { Some(client.get(&format!("{API}/users/{}", seen.login), false)?) } else { None };
         match got {
             Some(Got::Fresh(profile)) => {
                 asked.push(id.to_string());

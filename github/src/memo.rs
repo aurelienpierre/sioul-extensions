@@ -14,8 +14,9 @@
 //! - `a`, the account's number: a memo another account left (Sioul keeps
 //!   the memo across a new sign-in) is read as none;
 //! - `f`, when every search asked last answered in full (the day the
-//!   closures are searched from), and `w`, the time before which GitHub
-//!   asked not to be called again;
+//!   closures are searched from), `w`, the time before which GitHub asked
+//!   not to be called again, and `d`, 1 once a first run's search of what
+//!   closed in ninety days was read;
 //! - `l`, each set's items handed open last time, by GitHub's number, so
 //!   that one no longer listed is asked for (closed, it is handed closed);
 //! - `i`, one entry for each of those: `[number, "owner/repo", issue number,
@@ -60,6 +61,8 @@ pub struct Memo {
     pub a: u64,
     pub f: i64,
     pub w: i64,
+    /// A first run's search of what closed was read.
+    pub d: bool,
     /// Each set's ids handed open last time.
     pub l: BTreeMap<String, Vec<String>>,
     /// Where each of them is.
@@ -69,6 +72,10 @@ pub struct Memo {
 }
 
 fn zero(n: &i64) -> bool {
+    *n == 0
+}
+
+fn none(n: &u8) -> bool {
     *n == 0
 }
 
@@ -83,6 +90,8 @@ struct Wire {
     f: i64,
     #[serde(default, skip_serializing_if = "zero")]
     w: i64,
+    #[serde(default, skip_serializing_if = "none")]
+    d: u8,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     l: BTreeMap<String, Vec<u64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -120,7 +129,7 @@ impl Memo {
                 }
             }
         }
-        Self { a: wire.a, f: wire.f, w: wire.w, l, i, p }
+        Self { a: wire.a, f: wire.f, w: wire.w, d: wire.d == 1, l, i, p }
     }
 
     fn wire(&self) -> Wire {
@@ -133,7 +142,7 @@ impl Memo {
                 p.entry(day.to_string()).or_default().push(person);
             }
         }
-        Wire { v: FORM, a: self.a, f: self.f, w: self.w, l, i, p }
+        Wire { v: FORM, a: self.a, f: self.f, w: self.w, d: u8::from(self.d), l, i, p }
     }
 
     /// Only the items a set names; the profiles read most recently, within their bound.
@@ -185,7 +194,7 @@ impl Memo {
                 continue;
             }
             let Some(largest) = self.l.iter().max_by_key(|(_, ids)| ids.len()).map(|(set, _)| set.clone()) else {
-                return serde_json::to_string(&Wire { v: FORM, a: self.a, f: self.f, w: self.w, ..Wire::default() }).unwrap_or_default();
+                return serde_json::to_string(&Wire { v: FORM, a: self.a, f: self.f, w: self.w, d: u8::from(self.d), ..Wire::default() }).unwrap_or_default();
             };
             while excess > 0 {
                 let Some(id) = self.l.get_mut(&largest).and_then(Vec::pop) else { break };

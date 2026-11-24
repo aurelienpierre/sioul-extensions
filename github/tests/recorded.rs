@@ -846,7 +846,7 @@ fn a_second_page_is_read_and_a_search_github_answers_422_leaves_its_set_not_whol
 // ---------------------------------------------------------------- GitHub's limits
 
 #[test]
-fn a_rate_limit_mid_run_stops_it_hands_nothing_and_asks_nothing_before_the_reset() {
+fn a_rate_limit_mid_run_stops_the_asking_keeps_what_was_read_and_asks_nothing_before_the_reset() {
     let hub = usual();
     let mut host = stand_in(&hub);
     signed_in(&mut host);
@@ -860,10 +860,12 @@ fn a_rate_limit_mid_run_stops_it_hands_nothing_and_asks_nothing_before_the_reset
     }
     host.asked.clear();
     let reply = host.refresh::<GitHub>("en");
-    assert_eq!((reply["problem"]["kind"].as_str(), reply.get("tasks")), (Some("unreachable"), None), "nothing handed: {reply}");
-    assert_eq!(host.asked.len(), 4, "stopped at the refusal");
+    assert_eq!(host.asked.len(), 4, "nothing asked after the refusal");
+    assert_eq!(reply["problem"]["kind"], "unreachable", "two sets could not be read: said");
+    let sets: Vec<(&str, usize, bool)> = reply["tasks"].as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap(), s["items"].as_array().unwrap().len(), s["whole"].as_bool().unwrap())).collect();
+    assert_eq!(sets, [("assigned", 3, true), ("reviews", 1, true), ("authored", 0, false), ("mentioned", 0, false)], "what was read is handed; nothing let go of what was not");
     assert_eq!(memo(&host)["w"], json!(NOW + 1800), "no request before x-ratelimit-reset");
-    assert_eq!((memo(&host)["l"].clone(), memo(&host)["i"].clone()), (before["l"].clone(), before["i"].clone()), "nothing else of the stopped run kept");
+    assert_eq!((memo(&host)["l"].clone(), memo(&host)["i"].clone()), (before["l"].clone(), before["i"].clone()), "the sets not read keep what they listed, to be asked for once read");
     // Before the reset: not a single request.
     host.asked.clear();
     host.now = NOW + 1700;
@@ -888,6 +890,60 @@ fn a_secondary_limit_s_retry_after_is_obeyed() {
     assert_eq!((reply["problem"]["kind"].as_str(), host.asked.len()), (Some("unreachable"), 2));
     assert_eq!(memo(&host)["w"], json!(NOW + 120));
     assert!(host.log.iter().any(|l| l.contains("rate limit")), "{:?}", host.log);
+    assert_eq!((ids(&reply, "assigned"), set(&reply, "assigned")["whole"].as_bool()), (vec!["7000040".to_string(), "7000012".to_string()], Some(false)), "the issues read are handed, the set not whole");
+}
+
+#[test]
+fn a_good_answer_that_was_the_last_allowed_is_kept_then_nothing_more_is_asked() {
+    // The third search of a run answers in full, saying it was the last request allowed (the thirtieth search of a minute).
+    let hub = usual();
+    let mut host = stand_in(&hub);
+    signed_in(&mut host);
+    let shared = Rc::clone(&hub);
+    host.web = Box::new(move |request| {
+        let mut answer = shared.borrow_mut().answer(request);
+        if request.url.contains("user-review-requested") {
+            answer.headers.retain(|(name, _)| !name.starts_with("x-ratelimit"));
+            answer.headers.extend([("x-ratelimit-remaining".to_string(), "0".to_string()), ("x-ratelimit-reset".to_string(), (NOW + 40).to_string()), ("x-ratelimit-resource".to_string(), "search".to_string())]);
+        }
+        answer
+    });
+    let reply = host.refresh::<GitHub>("en");
+    assert_eq!(host.asked.len(), 3);
+    assert_eq!((ids(&reply, "reviews"), set(&reply, "reviews")["whole"].as_bool()), (vec!["7000020".to_string()], Some(true)), "the answer that said so is kept");
+    assert_eq!(memo(&host)["w"], json!(NOW + 40));
+    assert_eq!(reply["problem"]["kind"], "unreachable");
+}
+
+#[test]
+fn a_slow_line_stops_asking_in_time_and_people_after_two_minutes() {
+    // Ten seconds a request: the searches and the first run's closures take 100 seconds; people may then be asked for 20.
+    let hub = usual();
+    let mut host = stand_in(&hub);
+    signed_in(&mut host);
+    host.tick = 10;
+    let reply = host.refresh::<GitHub>("en");
+    assert_eq!(searches(&host), 10);
+    assert!(reply["tasks"].as_array().unwrap().iter().all(|s| s["whole"] == true));
+    let about_people = host.asked.len() - about_tasks(&host).len();
+    assert_eq!(about_people, 2, "two requests about people, then two minutes had passed");
+    // Thirty seconds a request: no task request starts after three and a half minutes.
+    let hub = usual();
+    let mut host = stand_in(&hub);
+    signed_in(&mut host);
+    host.tick = 30;
+    let reply = host.refresh::<GitHub>("en");
+    assert_eq!(host.asked.len(), 7, "seven searches in 210 seconds, then nothing");
+    assert_eq!(reply["problem"], Value::Null);
+    assert!(host.log.iter().any(|l| l.contains("people seen")), "{:?}", host.log);
+    // The first run's search of what closed did not fit: the next run makes it.
+    host.tick = 0;
+    host.asked.clear();
+    host.refresh::<GitHub>("en");
+    assert_eq!(host.asked.iter().filter(|r| r.url.contains("is%3Aclosed")).count(), 3);
+    host.asked.clear();
+    host.refresh::<GitHub>("en");
+    assert_eq!(host.asked.iter().filter(|r| r.url.contains("is%3Aclosed")).count(), 0, "once read, never again");
 }
 
 #[test]

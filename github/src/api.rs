@@ -10,14 +10,16 @@
 //!   set is brought), counted against GitHub's thirty searches a minute and
 //!   its 5,000 requests an hour.
 //! - **GitHub's limits are obeyed exactly** (its "Rate limits for the REST
-//!   API"): an answer saying `x-ratelimit-remaining: 0`, or carrying
-//!   `retry-after`, or a refusal that names the rate limit, ends the run at
-//!   once ([`Stop::Limited`]), with the time before which nothing is asked
-//!   again (`x-ratelimit-reset`, or `retry-after` seconds, or a minute when
-//!   GitHub says neither); the run writes nothing then.
+//!   API"): after an answer saying `x-ratelimit-remaining: 0` (kept: it is
+//!   a good answer), or carrying `retry-after`, or a refusal that names the
+//!   rate limit, nothing more is asked in the run ([`Client::limited`]: the
+//!   time before which nothing is asked again, `x-ratelimit-reset`, or
+//!   `retry-after` seconds, or a minute when GitHub says neither); what was
+//!   read is still handed, and the memo keeps that time.
 //! - **Bounded**: at most [`MOST_REQUESTS`] requests a call (Sioul allows
-//!   100), and at most [`MOST_SEARCHES`] of them searches (GitHub allows 30
-//!   searches a minute).
+//!   100), at most [`MOST_SEARCHES`] of them searches (GitHub allows 30
+//!   searches a minute), none after [`TASKS_TIME`] seconds (Sioul allows a
+//!   call 300, a request 30), and none about people after [`PEOPLE_TIME`].
 //! - **The token never reaches a line of the log nor a problem's words**:
 //!   the extension hides it from the log, and no message built here holds it.
 
@@ -36,6 +38,10 @@ pub const MOST_REQUESTS: usize = 95;
 /// The most searches a call makes: GitHub allows 30 a minute, and a call
 /// never lasts less than one.
 pub const MOST_SEARCHES: usize = 30;
+/// No request about tasks after this many seconds of a call.
+pub const TASKS_TIME: i64 = 210;
+/// No request about people after this many seconds of a call.
+pub const PEOPLE_TIME: i64 = 120;
 /// The longest wait GitHub's words are taken for (a day): a reset further
 /// off reads as a clock gone wrong, not a reason to stop for weeks.
 pub const LONGEST_WAIT: i64 = 86_400;
@@ -53,11 +59,14 @@ pub enum Got {
     Missing,
     /// Another status, with GitHub's own words cut short.
     Failed(u16, String),
+    /// GitHub's rate limit refused it: nothing more is asked in this run.
+    Limited,
     /// No answer: Sioul refused the request, or the network failed (Sioul's one word).
     Unanswered(String),
 }
 
-/// What ends a run at once: nothing is written then.
+/// What ends a run at once (a refused token: nothing is written then), or
+/// what a run met (the rate limit, said at its end).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     /// GitHub's rate limit: no request before this time (seconds since 1970).
@@ -73,17 +82,27 @@ pub struct Client<'h> {
     /// Requests made, and searches among them.
     pub asked: usize,
     pub searched: usize,
+    /// When the call began.
+    started: i64,
+    /// GitHub's rate limit met: no request before this time.
+    pub limited: Option<i64>,
 }
 
 impl<'h> Client<'h> {
     pub fn new(host: &'h mut dyn Host, token: String) -> Self {
         host.hide(&[&token]);
-        Self { host, token, asked: 0, searched: 0 }
+        let started = host.now();
+        Self { host, token, asked: 0, searched: 0, started, limited: None }
     }
 
-    /// Whether one more request (a search, when `search`) stays within this call's bounds.
-    pub fn may_ask(&self, search: bool) -> bool {
-        self.asked < MOST_REQUESTS && (!search || self.searched < MOST_SEARCHES)
+    /// Whether one more request (a search, when `search`) stays within this call's bounds and GitHub's limit.
+    pub fn may_ask(&mut self, search: bool) -> bool {
+        self.limited.is_none() && self.asked < MOST_REQUESTS && (!search || self.searched < MOST_SEARCHES) && self.host.now() - self.started < TASKS_TIME
+    }
+
+    /// Whether one more request about people may be made: as [`Client::may_ask`], within the first two minutes.
+    pub fn may_ask_people(&mut self) -> bool {
+        self.may_ask(false) && self.host.now() - self.started < PEOPLE_TIME
     }
 
     /// One `GET` of `url` (on `api.github.com`), a search when `search`.
@@ -103,7 +122,11 @@ impl<'h> Client<'h> {
         };
         let now = self.host.now();
         if let Some(until) = limited(&answer, now) {
-            return Err(Stop::Limited(until));
+            // Nothing more in this run; a good answer that says it was the last allowed is still read.
+            self.limited = Some(self.limited.map_or(until, |before| before.max(until)));
+            if answer.status != 200 {
+                return Ok(Got::Limited);
+            }
         }
         Ok(match answer.status {
             200 => match answer.json() {
