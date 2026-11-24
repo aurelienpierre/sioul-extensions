@@ -10,7 +10,7 @@
 //!   or `…/pull/<n>` (as `html_url` says it), and `also` the other form: GitHub
 //!   sends one to the other, and a task made by hand, or by Sioul's own
 //!   connector before the move, may hold either.
-//! - **Its state** (door-api.md §3): open → `open`; closed as completed, with
+//! - **Its state**: open → `open`; closed as completed, with
 //!   no reason, or a pull request merged → `done`; closed as not planned, as
 //!   a duplicate, or a pull request closed unmerged → `dropped`.
 //! - **Its title** on one line: a line break or a tab is a space.
@@ -46,8 +46,10 @@ pub struct Item {
 }
 
 /// Someone a thread names who may get a card: a person's own account
-/// (`"type": "User"`), never a bot (`Bot`, a login ending `[bot]`), never a
-/// mannequin (an account of an import, `MANNEQUIN`), never an organisation.
+/// (`"type": "User"`), never an account GitHub marks as a bot (`Bot`, a
+/// login ending `[bot]`), never a mannequin (an account of an import,
+/// `MANNEQUIN`), never an organisation, never the account GitHub puts in the
+/// place of a deleted one ("ghost").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Someone {
     /// GitHub's number for the account, which a rename does not change.
@@ -55,18 +57,22 @@ pub struct Someone {
     pub login: String,
 }
 
-/// A login as GitHub allows one: letters, digits and `-`, 39 at most.
+/// A login as GitHub makes one: letters, digits and `-`, and `_` before a
+/// managed account's enterprise code (`mona-cat_octo`); 64 at most.
 pub fn login_reads(login: &str) -> bool {
-    !login.is_empty() && login.len() <= 39 && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    !login.is_empty() && login.len() <= 64 && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
+
+/// The account GitHub shows in the place of a deleted one ("Deleted user").
+const GHOST: u64 = 10_137;
 
 /// The person of a `user` object, `association` its `author_association`.
 pub fn someone(user: &Value, association: Option<&str>) -> Option<Someone> {
     if association == Some("MANNEQUIN") || user["type"].as_str() != Some("User") {
         return None;
     }
-    let login = user["login"].as_str().filter(|login| login_reads(login))?;
-    Some(Someone { id: user["id"].as_u64().filter(|id| *id > 0)?, login: login.to_string() })
+    let login = user["login"].as_str().filter(|login| login_reads(login) && *login != "ghost")?;
+    Some(Someone { id: user["id"].as_u64().filter(|id| *id > 0 && *id != GHOST)?, login: login.to_string() })
 }
 
 /// A name of an owner or a repository as GitHub allows one (letters, digits,
@@ -188,7 +194,7 @@ mod tests {
     use serde_json::json;
 
     fn issue(state: &str, reason: Option<&str>, pull: Option<Value>) -> Value {
-        let mut issue = json!({ "id": 1001, "number": 12, "repository_url": "https://api.github.com/repos/octo/project", "html_url": "https://github.com/octo/project/issues/12", "title": "Crash", "state": state, "state_reason": reason, "closed_at": if state == "closed" { json!("2026-11-21T09:00:00Z") } else { Value::Null }, "updated_at": "2026-11-21T09:00:00Z", "labels": [{ "name": "bug" }], "assignees": [{ "login": "octo-dev" }] });
+        let mut issue = json!({ "id": 1001, "number": 12, "repository_url": "https://api.github.com/repos/octo--org/project", "html_url": "https://github.com/octo--org/project/issues/12", "title": "Crash", "state": state, "state_reason": reason, "closed_at": if state == "closed" { json!("2026-11-21T09:00:00Z") } else { Value::Null }, "updated_at": "2026-11-21T09:00:00Z", "labels": [{ "name": "bug" }], "assignees": [{ "login": "octo--dev" }] });
         if let Some(pull) = pull {
             issue["pull_request"] = pull;
         }
@@ -214,9 +220,9 @@ mod tests {
     #[test]
     fn an_item_reads_safely() {
         let item = read(&issue("open", None, Some(json!({ "merged_at": null })))).unwrap();
-        assert_eq!((item.id.as_str(), item.repo.as_str(), item.number, item.pull), ("1001", "octo/project", 12, true));
-        assert_eq!((item.address(), item.other_address()), ("https://github.com/octo/project/pull/12".to_string(), "https://github.com/octo/project/issues/12".to_string()));
-        for wrong in ["https://api.github.com/repos/octo", "https://api.github.com/repos/octo/../x", "https://api.github.com/repos/../project", "https://api.github.com/repos/octo/pro ject", "https://example.org/repos/octo/project", "https://api.github.com/repos/octo/project/extra"] {
+        assert_eq!((item.id.as_str(), item.repo.as_str(), item.number, item.pull), ("1001", "octo--org/project", 12, true));
+        assert_eq!((item.address(), item.other_address()), ("https://github.com/octo--org/project/pull/12".to_string(), "https://github.com/octo--org/project/issues/12".to_string()));
+        for wrong in ["https://api.github.com/repos/octo--org", "https://api.github.com/repos/octo--org/../x", "https://api.github.com/repos/../project", "https://api.github.com/repos/octo--org/pro ject", "https://example.org/repos/octo--org/project", "https://api.github.com/repos/octo--org/project/extra"] {
             let mut v = issue("open", None, None);
             v["repository_url"] = json!(wrong);
             assert_eq!(read(&v), None, "{wrong}");
@@ -224,17 +230,20 @@ mod tests {
         assert_eq!(one_line("\u{0007}Crash\r\nwhen\texporting  "), "Crash when exporting");
         // The author: a person's account only.
         let user = |login: &str, kind: &str| json!({ "login": login, "id": 42, "type": kind });
-        assert_eq!(someone(&user("octo-dev", "User"), Some("OWNER")), Some(Someone { id: 42, login: "octo-dev".into() }));
-        assert_eq!(someone(&user("dependabot[bot]", "Bot"), Some("NONE")), None, "a bot");
-        assert_eq!(someone(&user("octo-helper[bot]", "User"), None), None, "a login of a bot");
+        assert_eq!(someone(&user("octo--dev", "User"), Some("OWNER")), Some(Someone { id: 42, login: "octo--dev".into() }));
+        assert_eq!(someone(&user("octo--helper[bot]", "Bot"), Some("NONE")), None, "a bot");
+        assert_eq!(someone(&user("octo--helper[bot]", "User"), None), None, "a login of a bot");
         assert_eq!(someone(&user("old-account", "User"), Some("MANNEQUIN")), None, "a mannequin");
         assert_eq!(someone(&user("old-account", "Mannequin"), None), None);
-        assert_eq!(someone(&user("octo", "Organization"), None), None);
-        assert_eq!(someone(&json!({ "login": "octo-dev", "id": 0, "type": "User" }), None), None);
+        assert_eq!(someone(&user("octo--org", "Organization"), None), None);
+        assert_eq!(someone(&json!({ "login": "octo--dev", "id": 0, "type": "User" }), None), None);
+        assert_eq!(someone(&json!({ "login": "ghost", "id": 10_137, "type": "User" }), None), None, "a deleted account");
+        assert_eq!(someone(&user("mona-cat_octo", "User"), None).map(|s| s.login), Some("mona-cat_octo".into()), "a managed account's login");
+        assert_eq!(someone(&user("octo--dev/x", "User"), None), None);
         assert_eq!(seconds("2026-11-22T10:00:00Z"), Some(1_795_341_600));
         assert_eq!((seconds("2026-11-22T10:00:00+01:00"), seconds("2026-13-22T10:00:00Z"), seconds("")), (None, None, None));
-        let task = item.task(Why::Review, &["https://github.com/octo/old/issues/3".into(), "https://github.com/octo/project/pull/12".into()]);
-        assert_eq!(task.also, vec!["https://github.com/octo/project/issues/12".to_string(), "https://github.com/octo/old/issues/3".to_string()], "the other form, then the old ones, never its own address");
-        assert_eq!((task.context.as_str(), task.why, task.area), ("octo/project", Some(Why::Review), Some(Area::Work)));
+        let task = item.task(Why::Review, &["https://github.com/octo--org/old/issues/3".into(), "https://github.com/octo--org/project/pull/12".into()]);
+        assert_eq!(task.also, vec!["https://github.com/octo--org/project/issues/12".to_string(), "https://github.com/octo--org/old/issues/3".to_string()], "the other form, then the old ones, never its own address");
+        assert_eq!((task.context.as_str(), task.why, task.area), ("octo--org/project", Some(Why::Review), Some(Area::Work)));
     }
 }

@@ -747,11 +747,11 @@ mod tests {
             emails: vec!["m".repeat(MOST_TEXT + 1), "marie@example.org\r\n".into()],
             org: String::new(),
             note: format!("Line one\r\nLine two\n{}", "n".repeat(MOST_NOTE)),
-            profiles: vec!["https://github.com/octo-dev".into(), "http://github.com/octo-dev".into(), "https://github.com/octo-dev".into(), "https://github.com/a b".into(), "https://example.org/1".into(), "https://example.org/2".into(), "https://example.org/3".into(), "https://example.org/4".into()],
+            profiles: vec!["https://github.com/octo--dev".into(), "http://github.com/octo--dev".into(), "https://github.com/octo--dev".into(), "https://github.com/a b".into(), "https://example.org/1".into(), "https://example.org/2".into(), "https://example.org/3".into(), "https://example.org/4".into()],
         }
         .bounded()
         .unwrap();
-        assert_eq!(person.profiles, ["https://github.com/octo-dev", "https://example.org/1", "https://example.org/2", "https://example.org/3"], "https only, no space, once, four at most");
+        assert_eq!(person.profiles, ["https://github.com/octo--dev", "https://example.org/1", "https://example.org/2", "https://example.org/3"], "https only, no space, once, four at most");
         assert_eq!(person.id, "C-1", "cleaned, trimmed, never cut");
         assert!(person.name.starts_with("Marie é") && person.name.chars().count() == MOST_TEXT, "a long name is cut: {}", person.name.chars().count());
         assert_eq!(person.given.chars().count(), MOST_TEXT);

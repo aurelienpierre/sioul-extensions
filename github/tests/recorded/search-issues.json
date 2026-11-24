@@ -3,24 +3,24 @@
   "incomplete_results": false,
   "items": [
     {
-      "url": "https://api.github.com/repos/octo/project/issues/12",
-      "repository_url": "https://api.github.com/repos/octo/project",
-      "labels_url": "https://api.github.com/repos/octo/project/issues/12/labels{/name}",
-      "comments_url": "https://api.github.com/repos/octo/project/issues/12/comments",
-      "events_url": "https://api.github.com/repos/octo/project/issues/12/events",
-      "html_url": "https://github.com/octo/project/issues/12",
+      "url": "https://api.github.com/repos/octo--org/project/issues/12",
+      "repository_url": "https://api.github.com/repos/octo--org/project",
+      "labels_url": "https://api.github.com/repos/octo--org/project/issues/12/labels{/name}",
+      "comments_url": "https://api.github.com/repos/octo--org/project/issues/12/comments",
+      "events_url": "https://api.github.com/repos/octo--org/project/issues/12/events",
+      "html_url": "https://github.com/octo--org/project/issues/12",
       "id": 7000012,
       "node_id": "I_kwDOinvented12",
       "number": 12,
       "title": "Crash when exporting",
       "user": {
-        "login": "octo-reporter",
-        "id": 583301,
+        "login": "octo--reporter",
+        "id": 9990002,
         "node_id": "U_kgDOinvented1",
-        "avatar_url": "https://avatars.githubusercontent.com/u/583301?v=4",
+        "avatar_url": "https://avatars.githubusercontent.com/u/9990002?v=4",
         "gravatar_id": "",
-        "url": "https://api.github.com/users/octo-reporter",
-        "html_url": "https://github.com/octo-reporter",
+        "url": "https://api.github.com/users/octo--reporter",
+        "html_url": "https://github.com/octo--reporter",
         "type": "User",
         "site_admin": false
       },
@@ -28,7 +28,7 @@
         {
           "id": 9001,
           "node_id": "LA_kwDOinvented",
-          "url": "https://api.github.com/repos/octo/project/labels/bug",
+          "url": "https://api.github.com/repos/octo--org/project/labels/bug",
           "name": "bug",
           "color": "d73a4a",
           "default": true,
@@ -38,25 +38,25 @@
       "state": "open",
       "locked": false,
       "assignee": {
-        "login": "octo-dev",
-        "id": 583231,
+        "login": "octo--dev",
+        "id": 9990001,
         "node_id": "U_kgDOinvented",
-        "avatar_url": "https://avatars.githubusercontent.com/u/583231?v=4",
+        "avatar_url": "https://avatars.githubusercontent.com/u/9990001?v=4",
         "gravatar_id": "",
-        "url": "https://api.github.com/users/octo-dev",
-        "html_url": "https://github.com/octo-dev",
+        "url": "https://api.github.com/users/octo--dev",
+        "html_url": "https://github.com/octo--dev",
         "type": "User",
         "site_admin": false
       },
       "assignees": [
         {
-          "login": "octo-dev",
-          "id": 583231,
+          "login": "octo--dev",
+          "id": 9990001,
           "node_id": "U_kgDOinvented",
-          "avatar_url": "https://avatars.githubusercontent.com/u/583231?v=4",
+          "avatar_url": "https://avatars.githubusercontent.com/u/9990001?v=4",
           "gravatar_id": "",
-          "url": "https://api.github.com/users/octo-dev",
-          "html_url": "https://github.com/octo-dev",
+          "url": "https://api.github.com/users/octo--dev",
+          "html_url": "https://github.com/octo--dev",
           "type": "User",
           "site_admin": false
         }
@@ -70,7 +70,7 @@
       "active_lock_reason": null,
       "body": "Steps to reproduce: invented for tests.",
       "reactions": {
-        "url": "https://api.github.com/repos/octo/project/issues/12/reactions",
+        "url": "https://api.github.com/repos/octo--org/project/issues/12/reactions",
         "total_count": 0,
         "+1": 0,
         "-1": 0,
@@ -81,7 +81,7 @@
         "rocket": 0,
         "eyes": 0
       },
-      "timeline_url": "https://api.github.com/repos/octo/project/issues/12/timeline",
+      "timeline_url": "https://api.github.com/repos/octo--org/project/issues/12/timeline",
       "performed_via_github_app": null,
       "state_reason": null,
       "score": 1.0

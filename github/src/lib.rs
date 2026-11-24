@@ -10,7 +10,7 @@
 //! and keeps it with the account's login and number in the extension's
 //! secret; it never reaches the log nor a problem's words.
 //!
-//! **Each refresh** (door-api.md §3):
+//! **Each refresh** (Sioul's `docs/extensions.md`, the tasks a refresh hands back):
 //!
 //! 1. **Seven searches** (`GET /search/issues`), issues and pull requests
 //!    always apart (GitHub refuses a fine-grained token's search that could
@@ -82,7 +82,7 @@ const SEARCHES: [(&str, &str); 7] = [
     ("mp", "is:open is:pr mentions:@me archived:false"),
 ];
 
-/// A set: its id (door-api.md §3, fixed), its names, its reason, its searches.
+/// A set: its id (fixed: Sioul keeps the person's choice of list by it), its names, its reason, its searches.
 struct Set {
     id: &'static str,
     en: &'static str,
@@ -125,7 +125,7 @@ impl Extension for GitHub {
         let got = client.get(&format!("{API}/user"), None, false);
         let fault = match got {
             Ok(Got::Fresh(user, _)) => {
-                let login = user["login"].as_str().filter(|l| !l.is_empty() && l.len() <= 39 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+                let login = user["login"].as_str().filter(|login| items::login_reads(login));
                 match (login, user["id"].as_u64()) {
                     (Some(login), Some(id)) => {
                         let kept = serde_json::to_string(&Account { t: token, l: login.to_string(), i: id }).unwrap_or_default();
@@ -246,11 +246,22 @@ fn search(client: &mut Client, query: &str, validator: Option<&str>, pages: usiz
                 }
             }
             other if page == 1 => {
-                return Ok(Searched::Failed(match other {
+                let fault = match &other {
                     Got::Failed(422, said) => Some(Fault::Changed(format!("GitHub refused a search: {said}"))),
                     Got::Failed(403, said) => Some(Fault::Refused(format!("GitHub refused a search: {said}"))),
                     _ => None,
-                }));
+                };
+                // Every search not read says why in the log, whatever is said to the person.
+                let why = match &other {
+                    Got::Failed(status, said) => format!("GitHub answered {status} {said}"),
+                    Got::Unanswered(why) => format!("Sioul refused: {why}"),
+                    Got::Unchanged => "an answer 304 that was not asked for".into(),
+                    Got::Moved(_) => "a redirect".into(),
+                    Got::Missing => "GitHub answered 404".into(),
+                    Got::Fresh(..) => "an answer that does not read".into(),
+                };
+                client.host.log(&format!("refresh: a search not read ({query}): {}", why.trim()));
+                return Ok(Searched::Failed(fault));
             }
             // A later page that did not come: what came is not all.
             _ => {
@@ -630,7 +641,7 @@ mod tests {
         }
         let keys: Vec<&str> = SETS.iter().flat_map(|set| set.searches.iter().copied()).collect();
         assert_eq!(keys, SEARCHES.iter().map(|(key, _)| *key).collect::<Vec<_>>(), "each search behind one set, in the sets' order");
-        assert_eq!(SETS.iter().map(|set| set.id).collect::<Vec<_>>(), ["assigned", "reviews", "authored", "mentioned"], "door-api.md's ids, strongest first");
+        assert_eq!(SETS.iter().map(|set| set.id).collect::<Vec<_>>(), ["assigned", "reviews", "authored", "mentioned"], "the sets' fixed ids, strongest first");
         assert_eq!(search_address("is:open is:pr assignee:@me archived:false", 2), "https://api.github.com/search/issues?q=is%3Aopen+is%3Apr+assignee%3A%40me+archived%3Afalse&sort=updated&order=desc&per_page=100&page=2");
     }
 }

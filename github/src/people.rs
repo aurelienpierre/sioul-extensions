@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The people of your threads, as one set of contacts (the plan's §5,
-//! decisions 6 to 9; door-api.md §7): who opened, commented on or reviewed
-//! the issues and pull requests of the four sets, in the last twelve months.
+//! The people of your threads, as one set of contacts: who opened, commented
+//! on or reviewed the issues and pull requests of the sets brought (each set
+//! that has a list on this device, as the call says; all four when it says
+//! nothing), in the last twelve months.
 //!
-//! - **Who**: a person's own account only: never a bot, a mannequin (an
-//!   account of an import) or an organisation, never the signed-in account.
-//!   Only the people of these threads, never a repository's whole crowd, and
-//!   no commit's author (decision 6).
+//! - **Who**: a person's own account only: never an account GitHub marks as
+//!   a bot, a mannequin (an account of an import), an organisation or the
+//!   account standing for a deleted one, never the signed-in account. Only
+//!   the people of these threads, never a repository's whole crowd, and no
+//!   commit's author.
 //! - **Read**: an item's comments (`GET /repos/{o}/{r}/issues/{n}/comments`)
 //!   only when it changed since its people were last read, and then only
 //!   `since` that time (the last twelve months on a first read); a pull
@@ -19,12 +21,12 @@
 //!   activity first: their account's number as the id (a
 //!   renamed account stays one person), the profile's name (else the login),
 //!   its company, its **public** e-mail address when it shows one (never a
-//!   `noreply` address, never a commit's: decision 7), and the profile's
+//!   `noreply` address, never a commit's), and the profile's
 //!   address. Never an avatar, a biography, a location. Sioul only adds to
 //!   cards and never deletes one, so a person not handed this run keeps their
 //!   card as it is; the set says `let_go`: a card the person deletes does not
-//!   come back (decision 9).
-//! - **2,000 people at most** (decision 6): the memo knows each person whose
+//!   come back.
+//! - **2,000 people at most**: the memo knows each person whose
 //!   profile was read, by the day it was; a person not known yet is read only
 //!   while fewer than 2,000 are, and a person whose profile was last read
 //!   more than [`FORGOTTEN_DAYS`] days ago (no activity in your threads for
@@ -46,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const SET_ID: &str = "people";
 const EN: &str = "People of your threads";
 const FR: &str = "Les personnes de vos fils de discussion";
-/// The most people handed (decision 6).
+/// The most people known.
 pub const MOST_PEOPLE: usize = 2_000;
 /// The window of activity that counts: twelve months.
 const YEAR: i64 = 365 * 86_400;
@@ -257,23 +259,25 @@ mod tests {
 
     #[test]
     fn a_profile_gives_a_name_a_company_a_public_address_and_its_page_nothing_else() {
-        let profile = json!({ "login": "octo-reviewer", "id": 583_302, "type": "User", "name": "Octo\nReviewer", "company": "@example", "email": "octo-reviewer@example.org", "avatar_url": "https://avatars.githubusercontent.com/u/583302", "bio": "An invented biography.", "location": "Example City", "blog": "https://example.org" });
-        let contact = person(&profile, 583_302).unwrap();
+        let profile = json!({ "login": "octo--reviewer", "id": 9_990_003, "type": "User", "name": "Octo\nReviewer", "company": "@example", "email": "octo--reviewer@example.org", "avatar_url": "https://avatars.githubusercontent.com/u/9990003", "bio": "An invented biography.", "location": "Example City", "blog": "https://example.org" });
+        let contact = person(&profile, 9_990_003).unwrap();
         assert_eq!(
             serde_json::to_value(&contact).unwrap(),
-            json!({ "id": "583302", "name": "Octo Reviewer", "emails": ["octo-reviewer@example.org"], "org": "example", "profiles": ["https://github.com/octo-reviewer"] }),
+            json!({ "id": "9990003", "name": "Octo Reviewer", "emails": ["octo--reviewer@example.org"], "org": "example", "profiles": ["https://github.com/octo--reviewer"] }),
             "never the avatar, the biography, the location or the blog"
         );
         // No name: the login. No public address: none.
-        let bare = person(&json!({ "login": "octo-quiet", "id": 7, "type": "User", "name": null, "company": null, "email": null }), 7).unwrap();
-        assert_eq!((bare.name.as_str(), bare.emails.len(), bare.org.as_str()), ("octo-quiet", 0, ""));
+        let bare = person(&json!({ "login": "octo--quiet", "id": 7, "type": "User", "name": null, "company": null, "email": null }), 7).unwrap();
+        assert_eq!((bare.name.as_str(), bare.emails.len(), bare.org.as_str()), ("octo--quiet", 0, ""));
         // Another account than the one seen, a bot, an organisation: nobody.
-        assert_eq!(person(&json!({ "login": "octo", "id": 8, "type": "User" }), 7), None);
-        assert_eq!(person(&json!({ "login": "octo-ci", "id": 7, "type": "Bot" }), 7), None);
-        for noreply in ["583302+octo-reviewer@users.noreply.github.com", "octo-reviewer@users.noreply.github.com", "noreply@example.org", "no-reply@example.org", "NoReply@Example.org"] {
+        assert_eq!(person(&json!({ "login": "octo--org", "id": 8, "type": "User" }), 7), None);
+        assert_eq!(person(&json!({ "login": "octo--ci", "id": 7, "type": "Bot" }), 7), None);
+        // A managed account's login, with its `_`.
+        assert_eq!(person(&json!({ "login": "octo--dev_octo", "id": 7, "type": "User" }), 7).map(|c| c.profiles), Some(vec!["https://github.com/octo--dev_octo".to_string()]));
+        for noreply in ["9990003+octo--reviewer@users.noreply.github.com", "octo--reviewer@users.noreply.github.com", "noreply@example.org", "no-reply@example.org", "NoReply@Example.org"] {
             assert_eq!(public_address(noreply), None, "{noreply}");
         }
-        for wrong in ["octo", "@example.org", "octo@example", "octo @example.org", "octo@.org"] {
+        for wrong in ["octo--org", "@example.org", "octo--org@example", "octo--org @example.org", "octo--org@.org"] {
             assert_eq!(public_address(wrong), None, "{wrong}");
         }
         assert_eq!(public_address(" Octo@Example.org ").as_deref(), Some("Octo@Example.org"));

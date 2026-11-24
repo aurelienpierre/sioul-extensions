@@ -250,15 +250,15 @@ mod tests {
     fn item() -> Task {
         Task {
             text: String::new(),
-            address: "https://github.com/octo/project/issues/12".into(),
-            also: vec!["https://github.com/octo/project/pull/12".into()],
+            address: "https://github.com/octo--org/project/issues/12".into(),
+            also: vec!["https://github.com/octo--org/project/pull/12".into()],
             updated: Some("2026-11-20T10:00:00Z".into()),
             labels: vec!["bug".into()],
-            assigned: vec!["octo-dev".into()],
-            context: "octo/project".into(),
+            assigned: vec!["octo--dev".into()],
+            context: "octo--org/project".into(),
             why: Some(Why::Assigned),
             area: Some(Area::Work),
-            ..Task::new("octo/project#12", "Crash when exporting", TaskState::Open)
+            ..Task::new("octo--org/project#12", "Crash when exporting", TaskState::Open)
         }
     }
 
@@ -274,15 +274,15 @@ mod tests {
                     "name": "Assigned to you",
                     "whole": true,
                     "items": [{
-                        "id": "octo/project#12",
+                        "id": "octo--org/project#12",
                         "title": "Crash when exporting",
-                        "address": "https://github.com/octo/project/issues/12",
-                        "also": ["https://github.com/octo/project/pull/12"],
+                        "address": "https://github.com/octo--org/project/issues/12",
+                        "also": ["https://github.com/octo--org/project/pull/12"],
                         "state": "open",
                         "updated": "2026-11-20T10:00:00Z",
                         "labels": ["bug"],
-                        "assigned": ["octo-dev"],
-                        "context": "octo/project",
+                        "assigned": ["octo--dev"],
+                        "context": "octo--org/project",
                         "why": "assigned",
                         "area": "work"
                     }]
@@ -292,10 +292,10 @@ mod tests {
             })
         );
         // A set of contacts the reply names in `let_go` says so; the others say nothing of it.
-        let people = crate::ContactSet { id: "people".into(), name: "People".into(), people: vec![crate::Contact { id: "583231".into(), name: "Octo Dev".into(), profiles: vec!["https://github.com/octo-dev".into()], ..crate::Contact::default() }] };
+        let people = crate::ContactSet { id: "people".into(), name: "People".into(), people: vec![crate::Contact { id: "9990001".into(), name: "Octo Dev".into(), profiles: vec!["https://github.com/octo--dev".into()], ..crate::Contact::default() }] };
         let clients = crate::ContactSet { id: "clients".into(), name: "Clients".into(), people: Vec::new() };
         let with = serde_json::to_value(Refreshed { reply: RefreshReply { contacts: vec![people, clients], ..RefreshReply::default() }, let_go: vec!["people".into()], ..Refreshed::default() }).unwrap();
-        assert_eq!(with["contacts"][0], json!({ "id": "people", "name": "People", "let_go": true, "people": [{ "id": "583231", "name": "Octo Dev", "profiles": ["https://github.com/octo-dev"] }] }));
+        assert_eq!(with["contacts"][0], json!({ "id": "people", "name": "People", "let_go": true, "people": [{ "id": "9990001", "name": "Octo Dev", "profiles": ["https://github.com/octo--dev"] }] }));
         assert_eq!(with["contacts"][1].get("let_go"), None);
         // No set, no memo: no key, as an extension that brings no tasks says nothing of them.
         let bare = serde_json::to_value(Refreshed::default()).unwrap();
@@ -323,10 +323,10 @@ mod tests {
         let task = Task {
             title: format!("\u{202E}Crash\u{0007}\nwhen {long}"),
             text: format!("Line one\r\nLine two\n{}", "t".repeat(MOST_TASK_TEXT)),
-            address: "  https://github.com/octo/project/issues/12\r\n".into(),
-            also: vec!["http://github.com/octo/project/pull/12".into(), "https://github.com/octo/project/issues/12".into(), format!("https://github.com/{}", "x".repeat(MOST_TEXT)), "https://github.com/octo/project/pull/12".into(), "https://github.com/octo/project/pull/12".into()],
+            address: "  https://github.com/octo--org/project/issues/12\r\n".into(),
+            also: vec!["http://github.com/octo--org/project/pull/12".into(), "https://github.com/octo--org/project/issues/12".into(), format!("https://github.com/{}", "x".repeat(MOST_TEXT)), "https://github.com/octo--org/project/pull/12".into(), "https://github.com/octo--org/project/pull/12".into()],
             labels: (0..40).map(|i| format!("label {i}")).chain(["  ".to_string(), "label 0".to_string()]).collect(),
-            assigned: (0..20).map(|i| format!("octo-dev-{i}")).collect(),
+            assigned: (0..20).map(|i| format!("octo--dev-{i}")).collect(),
             updated: Some("yesterday".into()),
             due: Some("2026-11-30".into()),
             closed: Some("2026-11-21T09:00:00+01:00".into()),
@@ -336,8 +336,8 @@ mod tests {
         .unwrap();
         assert!(task.title.starts_with("Crashwhen é") && task.title.chars().count() == MOST_TEXT, "one line, cut: {:?}", task.title.chars().take(12).collect::<String>());
         assert!(task.text.starts_with("Line one\nLine two\nt") && task.text.chars().count() == MOST_TASK_TEXT, "the text keeps its lines, cut");
-        assert_eq!(task.address, "https://github.com/octo/project/issues/12", "trimmed");
-        assert_eq!(task.also, vec!["https://github.com/octo/project/pull/12".to_string()], "not http, not the address again, not too long, once");
+        assert_eq!(task.address, "https://github.com/octo--org/project/issues/12", "trimmed");
+        assert_eq!(task.also, vec!["https://github.com/octo--org/project/pull/12".to_string()], "not http, not the address again, not too long, once");
         assert_eq!((task.labels.len(), task.labels[0].as_str()), (MOST_LABELS, "label 0"));
         assert_eq!(task.assigned.len(), MOST_ASSIGNED);
         assert_eq!((task.updated, task.due.as_deref(), task.closed.as_deref()), (None, Some("2026-11-30"), Some("2026-11-21T09:00:00+01:00")));

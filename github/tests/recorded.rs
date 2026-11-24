@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The extension against a stand-in of GitHub's REST API, never GitHub
-//! itself: an invented account (`octo-dev`, 583231), invented repositories
-//! (`octo/project`, `octo/tools`, `octo/moved`), invented people (`octo-
-//! reporter`, `octo-commenter`, `octo-reviewer`, a bot, a mannequin), an
+//! itself: an invented account (`octo--dev`, 9990001), invented repositories
+//! (`octo--org/project`, `octo--org/tools`, `octo--org/moved`), invented people (`octo-
+//! reporter`, `octo--commenter`, `octo--reviewer`, a bot, a mannequin), an
 //! invented token. The answers take the shapes of GitHub's own REST
 //! documentation ("Search issues and pull requests", "Get an issue", "List
 //! issue comments", "List reviews for a pull request", "Get a user", "Get
@@ -28,8 +28,8 @@ use std::rc::Rc;
 /// 2026-11-22T10:00:00Z.
 const NOW: i64 = 1_795_341_600;
 const TOKEN: &str = "invented-access-token-for-tests-only-0000000000000000";
-const LOGIN: &str = "octo-dev";
-const ACCOUNT: u64 = 583_231;
+const LOGIN: &str = "octo--dev";
+const ACCOUNT: u64 = 9_990_001;
 const DAY: i64 = 86_400;
 
 fn recorded(name: &str) -> String {
@@ -59,23 +59,28 @@ fn me() -> Who {
 }
 
 fn reporter() -> Who {
-    who(583_301, "octo-reporter")
+    who(9_990_002, "octo--reporter")
 }
 
 fn commenter() -> Who {
-    who(583_303, "octo-commenter")
+    who(9_990_004, "octo--commenter")
 }
 
 fn reviewer() -> Who {
-    who(583_302, "octo-reviewer")
+    who(9_990_003, "octo--reviewer")
 }
 
 fn bot() -> Who {
-    Who { id: 49_699_333, login: "dependabot[bot]".into(), kind: "Bot" }
+    Who { id: 9_990_010, login: "octo--helper[bot]".into(), kind: "Bot" }
+}
+
+/// The account GitHub shows for a deleted one.
+fn ghost() -> Who {
+    who(10_137, "ghost")
 }
 
 fn mannequin() -> Who {
-    Who { id: 583_399, login: "old-import".into(), kind: "Mannequin" }
+    Who { id: 9_990_009, login: "octo--import".into(), kind: "Mannequin" }
 }
 
 /// A `user` object as GitHub writes one.
@@ -328,7 +333,7 @@ impl Hub {
         assert_eq!(header("X-GitHub-Api-Version").as_deref(), Some("2022-11-28"));
         assert_eq!(header("User-Agent").as_deref(), Some("Sioul-extension-github/0.1.0"), "the extension names itself, nothing of the device");
         if self.limit_from.is_some_and(|from| self.count >= from) {
-            let mut refused = Answer::new(403, r#"{"message":"API rate limit exceeded for user ID 583231.","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api"}"#);
+            let mut refused = Answer::new(403, r#"{"message":"API rate limit exceeded for user ID 9990001.","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api"}"#);
             refused.headers = vec![("x-ratelimit-limit".into(), "5000".into()), ("x-ratelimit-remaining".into(), "0".into()), ("x-ratelimit-reset".into(), (NOW + 1800).to_string())];
             return refused;
         }
@@ -401,7 +406,7 @@ impl Hub {
         }
         let (repo, number) = match parts.as_slice() {
             ["repos", owner, name, "issues", n] => (format!("{owner}/{name}"), n.parse::<u64>().unwrap()),
-            ["repositories", "9001", "issues", n] => {
+            ["repositories", "900000009001", "issues", n] => {
                 let number = n.parse::<u64>().unwrap();
                 (self.moved.iter().find(|(_, (_, to))| *to == number).unwrap().1.0.clone(), number)
             }
@@ -409,7 +414,7 @@ impl Hub {
         };
         if let Some((_, (_, to))) = self.moved.iter().find(|((r, n), _)| *r == repo && *n == number) {
             let mut moved = self.headers(301, r#"{"message":"Moved Permanently","documentation_url":"https://docs.github.com/rest/issues/issues#get-an-issue"}"#, false);
-            moved.headers.push(("location".into(), format!("https://api.github.com/repositories/9001/issues/{to}")));
+            moved.headers.push(("location".into(), format!("https://api.github.com/repositories/900000009001/issues/{to}")));
             return moved;
         }
         if self.deleted.contains(&(repo.clone(), number)) {
@@ -438,25 +443,25 @@ fn signed_in(host: &mut StandIn) {
 
 /// The usual account: an issue and a pull request assigned, a review asked,
 /// an issue opened and mentioning, an issue both assigned and mentioning;
-/// opened by `octo-reporter` (but the one opened by the account), commented
-/// on by `octo-commenter`, a bot, a mannequin, the account itself and
-/// `octo-reporter`, reviewed by `octo-reviewer`.
+/// opened by `octo--reporter` (but the one opened by the account), commented
+/// on by `octo--commenter`, a bot, a mannequin, the account itself and
+/// `octo--reporter`, reviewed by `octo--reviewer`.
 fn usual() -> Rc<RefCell<Hub>> {
     let hub = Hub {
         issues: vec![
-            issue(7_000_012, "octo/project", 12, false).assigned().commented(said(commenter(), 3 * DAY)).commented(said(bot(), 2 * DAY)).commented(said(me(), 2 * DAY)),
-            issue(7_000_013, "octo/project", 13, true).assigned(),
-            issue(7_000_020, "octo/tools", 20, true).review().reviewed(said(reviewer(), 2 * DAY)).commented(said(mannequin(), 5 * DAY)),
-            issue(7_000_030, "octo/tools", 30, false).author().mention().commented(said(reporter(), 4 * DAY)),
-            issue(7_000_040, "octo/project", 40, false).assigned().mention(),
+            issue(7_000_012, "octo--org/project", 12, false).assigned().commented(said(commenter(), 3 * DAY)).commented(said(bot(), 2 * DAY)).commented(said(me(), 2 * DAY)),
+            issue(7_000_013, "octo--org/project", 13, true).assigned(),
+            issue(7_000_020, "octo--org/tools", 20, true).review().reviewed(said(reviewer(), 2 * DAY)).commented(said(mannequin(), 5 * DAY)),
+            issue(7_000_030, "octo--org/tools", 30, false).author().mention().commented(said(reporter(), 4 * DAY)),
+            issue(7_000_040, "octo--org/project", 40, false).assigned().mention().commented(said(ghost(), DAY)),
         ],
         profiles: vec![
-            Profile { who: reporter(), name: Some("Octo Reporter"), company: Some("@example"), email: Some("octo-reporter@example.org") },
+            Profile { who: reporter(), name: Some("Octo Reporter"), company: Some("@example"), email: Some("octo--reporter@example.org") },
             Profile { who: commenter(), name: None, company: None, email: None },
-            Profile { who: reviewer(), name: Some("Octo Reviewer"), company: None, email: Some("583302+octo-reviewer@users.noreply.github.com") },
+            Profile { who: reviewer(), name: Some("Octo Reviewer"), company: None, email: Some("9990003+octo--reviewer@users.noreply.github.com") },
             Profile { who: bot(), name: None, company: None, email: None },
             Profile { who: mannequin(), name: Some("An imported account"), company: None, email: None },
-            Profile { who: me(), name: Some("Octo Dev"), company: Some("Example"), email: Some("octo-dev@example.org") },
+            Profile { who: me(), name: Some("Octo Dev"), company: Some("Example"), email: Some("octo--dev@example.org") },
         ],
         ..Hub::default()
     };
@@ -550,6 +555,17 @@ fn a_refused_token_is_a_sign_in_problem_and_its_words_never_hold_it() {
     assert_eq!(host.refresh::<GitHub>("en")["problem"]["kind"], "sign-in");
 }
 
+#[test]
+fn a_managed_account_s_login_signs_in() {
+    // An enterprise's managed account: its login ends with `_` and the enterprise's code.
+    let mut host = StandIn::new(NOW);
+    host.hosts = manifest_list(&entry(), "hosts");
+    host.web = Box::new(|_| Answer::new(200, recorded("user.json").replace("\"login\": \"octo--dev\"", "\"login\": \"octo--dev_octo\"")));
+    assert_eq!(host.sign_in_with::<GitHub>("en", None, &[("token", TOKEN)]), json!({ "signed_in": true }), "{:?}", host.log);
+    let kept: Value = serde_json::from_str(host.secret.as_ref().unwrap()).unwrap();
+    assert_eq!(kept["l"], "octo--dev_octo");
+}
+
 // ---------------------------------------------------------------- the four sets
 
 #[test]
@@ -574,19 +590,19 @@ fn a_first_run_hands_four_sets_strongest_first_each_item_with_its_addresses() {
         &json!({
             "id": "7000012",
             "title": "Invented issue 12",
-            "address": "https://github.com/octo/project/issues/12",
-            "also": ["https://github.com/octo/project/pull/12"],
+            "address": "https://github.com/octo--org/project/issues/12",
+            "also": ["https://github.com/octo--org/project/pull/12"],
             "state": "open",
             "updated": "2026-11-20T10:00:00Z",
             "labels": ["bug"],
-            "assigned": ["octo-dev"],
-            "context": "octo/project",
+            "assigned": ["octo--dev"],
+            "context": "octo--org/project",
             "why": "assigned",
             "area": "work"
         })
     );
     let pull = item(&reply, "reviews", "7000020");
-    assert_eq!((pull["address"].as_str(), pull["also"][0].as_str(), pull["why"].as_str()), (Some("https://github.com/octo/tools/pull/20"), Some("https://github.com/octo/tools/issues/20"), Some("review")));
+    assert_eq!((pull["address"].as_str(), pull["also"][0].as_str(), pull["why"].as_str()), (Some("https://github.com/octo--org/tools/pull/20"), Some("https://github.com/octo--org/tools/issues/20"), Some("review")));
     // Seven searches, nothing else; each item's address is GitHub's own html_url.
     assert_eq!((about_tasks(&host).len(), searches(&host)), (7, 7), "{:?}", host.asked.iter().map(|r| &r.url).collect::<Vec<_>>());
     for i in &hub.borrow().issues {
@@ -604,8 +620,8 @@ fn a_first_run_hands_four_sets_strongest_first_each_item_with_its_addresses() {
 fn a_recorded_search_page_reads_as_github_writes_it() {
     let page: Value = serde_json::from_str(&recorded("search-issues.json")).unwrap();
     let item = crate::items::read(&page["items"][0]).unwrap();
-    assert_eq!((item.id.as_str(), item.repo.as_str(), item.number, item.pull, item.title.as_str()), ("7000012", "octo/project", 12, false, "Crash when exporting"));
-    assert_eq!((item.labels.clone(), item.assigned.clone(), item.updated.as_str()), (vec!["bug".to_string()], vec!["octo-dev".to_string()], "2026-11-20T10:00:00Z"));
+    assert_eq!((item.id.as_str(), item.repo.as_str(), item.number, item.pull, item.title.as_str()), ("7000012", "octo--org/project", 12, false, "Crash when exporting"));
+    assert_eq!((item.labels.clone(), item.assigned.clone(), item.updated.as_str()), (vec!["bug".to_string()], vec!["octo--dev".to_string()], "2026-11-20T10:00:00Z"));
     assert_eq!(item.address(), page["items"][0]["html_url"].as_str().unwrap(), "the address is GitHub's html_url");
 }
 
@@ -687,13 +703,13 @@ fn a_review_no_longer_listed_is_asked_for_by_number_found_closed_then_another_fo
         pr.review = false;
     });
     assert_eq!(item(&reply, "reviews", "7000020")["state"], "done");
-    assert!(host.asked.iter().any(|r| r.url == "https://api.github.com/repos/octo/tools/issues/20"), "asked by its number");
+    assert!(host.asked.iter().any(|r| r.url == "https://api.github.com/repos/octo--org/tools/issues/20"), "asked by its number");
     assert_eq!(set(&reply, "reviews")["whole"], true);
     // Another, deleted: 404, left out of a whole set, so that Sioul lets its task go.
     let hub = usual();
     let (_, reply) = after(&hub, |hub| {
         hub.issues.retain(|i| i.id != 7_000_020);
-        hub.deleted.push(("octo/tools".into(), 20));
+        hub.deleted.push(("octo--org/tools".into(), 20));
     });
     assert_eq!((ids(&reply, "reviews").len(), set(&reply, "reviews")["whole"].as_bool()), (0, Some(true)));
 }
@@ -726,33 +742,33 @@ fn an_item_still_open_but_no_longer_listed_waits_an_hour_then_is_let_go() {
 
 #[test]
 fn a_transferred_issue_is_followed_and_keeps_its_old_addresses_to_bind_by() {
-    // Transferred to octo/moved as #5: still assigned, found by the search at its new place.
+    // Transferred to octo--org/moved as #5: still assigned, found by the search at its new place.
     let hub = usual();
     let (host, reply) = after(&hub, |hub| {
         let old = issue_mut(hub, 7_000_012);
-        old.repo = "octo/moved".into();
+        old.repo = "octo--org/moved".into();
         old.number = 5;
         old.id = 7_000_105;
         old.updated = NOW - 300;
-        hub.moved.push((("octo/project".into(), 12), ("octo/moved".into(), 5)));
+        hub.moved.push((("octo--org/project".into(), 12), ("octo--org/moved".into(), 5)));
     });
     let moved = item(&reply, "assigned", "7000105");
-    assert_eq!(moved["address"], "https://github.com/octo/moved/issues/5");
-    assert_eq!(moved["also"], json!(["https://github.com/octo/moved/pull/5", "https://github.com/octo/project/issues/12", "https://github.com/octo/project/pull/12"]), "the old addresses bind the task already there");
+    assert_eq!(moved["address"], "https://github.com/octo--org/moved/issues/5");
+    assert_eq!(moved["also"], json!(["https://github.com/octo--org/moved/pull/5", "https://github.com/octo--org/project/issues/12", "https://github.com/octo--org/project/pull/12"]), "the old addresses bind the task already there");
     assert!(!ids(&reply, "assigned").contains(&"7000012".to_string()));
-    assert_eq!(by_number(&host), ["https://api.github.com/repos/octo/project/issues/12", "https://api.github.com/repositories/9001/issues/5"], "the redirect followed once");
+    assert_eq!(by_number(&host), ["https://api.github.com/repos/octo--org/project/issues/12", "https://api.github.com/repositories/900000009001/issues/5"], "the redirect followed once");
     // Transferred and merged there meanwhile: handed done, with the old addresses.
     let hub = usual();
     let (_, reply) = after(&hub, |hub| {
         let old = issue_mut(hub, 7_000_013);
-        old.repo = "octo/moved".into();
+        old.repo = "octo--org/moved".into();
         old.number = 6;
         old.id = 7_000_106;
         old.closed(None, true, 4_000);
-        hub.moved.push((("octo/project".into(), 13), ("octo/moved".into(), 6)));
+        hub.moved.push((("octo--org/project".into(), 13), ("octo--org/moved".into(), 6)));
     });
     let closed = item(&reply, "assigned", "7000106");
-    assert_eq!((closed["state"].as_str(), closed["also"][1].as_str()), (Some("done"), Some("https://github.com/octo/project/issues/13")));
+    assert_eq!((closed["state"].as_str(), closed["also"][1].as_str()), (Some("done"), Some("https://github.com/octo--org/project/issues/13")));
 }
 
 // ---------------------------------------------------------------- what is not whole
@@ -780,7 +796,7 @@ fn a_search_answered_incomplete_or_past_github_s_thousand_leaves_its_set_not_who
 
 #[test]
 fn a_second_page_is_read_and_a_search_github_answers_422_leaves_its_set_not_whole() {
-    let hub = Rc::new(RefCell::new(Hub { issues: (1..=150).map(|n| issue(8_000_000 + n, "octo/project", n, false).assigned()).collect(), ..Hub::default() }));
+    let hub = Rc::new(RefCell::new(Hub { issues: (1..=150).map(|n| issue(8_000_000 + n, "octo--org/project", n, false).assigned()).collect(), ..Hub::default() }));
     let mut host = stand_in(&hub);
     signed_in(&mut host);
     let reply = host.refresh::<GitHub>("en");
@@ -794,11 +810,23 @@ fn a_second_page_is_read_and_a_search_github_answers_422_leaves_its_set_not_whol
     let mut host = stand_in(&hub);
     signed_in(&mut host);
     let shared = Rc::clone(&hub);
-    host.web = Box::new(move |request| if request.url.contains("mentions") { refused.clone() } else { shared.borrow_mut().answer(request) });
+    host.web = Box::new(move |request| {
+        if request.url.contains("mentions") {
+            refused.clone()
+        } else if request.url.contains("author") {
+            Answer::new(503, "")
+        } else {
+            shared.borrow_mut().answer(request)
+        }
+    });
     let reply = host.refresh::<GitHub>("en");
-    assert_eq!(reply["problem"]["kind"], "changed");
+    assert_eq!(reply["problem"]["kind"], "changed", "a refused search's words: an update is needed");
     let whole: Vec<bool> = reply["tasks"].as_array().unwrap().iter().map(|s| s["whole"].as_bool().unwrap()).collect();
-    assert_eq!(whole, [true, true, true, false]);
+    assert_eq!(whole, [true, true, false, false]);
+    // Each search not read leaves its line in the log: the refused ones and the one GitHub could not answer.
+    let lines: Vec<&String> = host.log.iter().filter(|l| l.contains("a search not read")).collect();
+    assert_eq!(lines.len(), 4, "{:?}", host.log);
+    assert!(lines.iter().any(|l| l.contains("503")) && lines.iter().any(|l| l.contains("422")));
 }
 
 // ---------------------------------------------------------------- GitHub's limits
@@ -851,7 +879,7 @@ fn a_secondary_limit_s_retry_after_is_obeyed() {
 #[test]
 fn many_items_leaving_at_once_are_asked_for_twenty_a_run() {
     // Thirty reviews given two hours ago, none closed: the closures' search finds none; twenty asked by number, ten held.
-    let hub = Rc::new(RefCell::new(Hub { issues: (1..=30).map(|n| issue(9_000_000 + n, "octo/tools", n, true).review()).collect(), ..Hub::default() }));
+    let hub = Rc::new(RefCell::new(Hub { issues: (1..=30).map(|n| issue(9_000_000 + n, "octo--org/tools", n, true).review()).collect(), ..Hub::default() }));
     let (mut host, reply) = after(&hub, |hub| {
         for pr in hub.issues.iter_mut() {
             pr.review = false;
@@ -878,7 +906,7 @@ fn a_hostile_title_and_an_item_past_a_bound_are_bounded_never_the_whole_reply() 
         let i = issue_mut(&mut hub, 7_000_012);
         i.title = format!("\u{202E}Crash\u{0007}\r\nwhen\texporting {}", "é".repeat(300));
         i.labels = (0..40).map(|n| format!("label {n}")).collect();
-        i.assignees = (0..20).map(|n| format!("octo-dev-{n}")).collect();
+        i.assignees = (0..20).map(|n| format!("octo--dev-{n}")).collect();
         issue_mut(&mut hub, 7_000_013).title = " \u{0001}\n ".into();
     }
     let mut host = stand_in(&hub);
@@ -932,22 +960,22 @@ fn the_people_of_the_threads_come_as_one_set_let_go_bots_mannequins_and_oneself_
     assert_eq!((set["id"].as_str(), set["name"].as_str(), set["let_go"].as_bool()), (Some("people"), Some("People of your threads"), Some(true)));
     assert_eq!(reply["contacts"].as_array().unwrap().len(), 1);
     // The most recent first: the reviewer (two days ago), the commenter (three), the reporter (four).
-    assert_eq!(people(&reply), ["583302", "583303", "583301"], "each by the account's number; no bot, no mannequin, not the account itself");
+    assert_eq!(people(&reply), ["9990003", "9990004", "9990002"], "each by the account's number; no bot, no mannequin, not the account itself");
     assert_eq!(
         set["people"][2],
-        json!({ "id": "583301", "name": "Octo Reporter", "emails": ["octo-reporter@example.org"], "org": "example", "profiles": ["https://github.com/octo-reporter"] }),
+        json!({ "id": "9990002", "name": "Octo Reporter", "emails": ["octo--reporter@example.org"], "org": "example", "profiles": ["https://github.com/octo--reporter"] }),
         "the name, the company, the public address and the profile's address: nothing else"
     );
-    assert_eq!(set["people"][1], json!({ "id": "583303", "name": "octo-commenter", "profiles": ["https://github.com/octo-commenter"] }), "no name: the login; no public address: none");
+    assert_eq!(set["people"][1], json!({ "id": "9990004", "name": "octo--commenter", "profiles": ["https://github.com/octo--commenter"] }), "no name: the login; no public address: none");
     assert_eq!(set["people"][0].get("emails"), None, "never a noreply address");
     let text = reply.to_string();
-    for never in ["Invented words", "biography", "Example City", "avatars.githubusercontent", "dependabot", "old-import", "octo-dev@example.org"] {
+    for never in ["Invented words", "biography", "Example City", "avatars.githubusercontent", "octo--helper", "octo--import", "octo--dev@example.org", "ghost", "10137"] {
         assert!(!text.contains(never), "{never} in the reply");
     }
     // Each person's profile asked once; never the bot's, the mannequin's or the account's own.
     let mut asked = profiles_asked(&host);
     asked.sort();
-    assert_eq!(asked, ["https://api.github.com/users/octo-commenter", "https://api.github.com/users/octo-reporter", "https://api.github.com/users/octo-reviewer"]);
+    assert_eq!(asked, ["https://api.github.com/users/octo--commenter", "https://api.github.com/users/octo--reporter", "https://api.github.com/users/octo--reviewer"]);
     // Comments of the last twelve months; reviews of the pull requests only.
     let comments: Vec<&Request> = host.asked.iter().filter(|r| r.url.contains("/comments")).collect();
     assert_eq!(comments.len(), 5, "one read of each item's comments");
@@ -956,7 +984,7 @@ fn the_people_of_the_threads_come_as_one_set_let_go_bots_mannequins_and_oneself_
     // Numbers in the log, never a name.
     let line = host.log.iter().find(|l| l.contains("people seen")).unwrap();
     assert!(line.contains("assigned 2, reviews 2, authored 1, mentioned 1, 3 in all; 3 profile(s) read"), "{line}");
-    assert!(!host.log.iter().any(|l| l.contains("octo-reporter") || l.contains("Octo Reporter")), "{:?}", host.log);
+    assert!(!host.log.iter().any(|l| l.contains("octo--reporter") || l.contains("Octo Reporter")), "{:?}", host.log);
     // In French, the set's name in French.
     let mut host = stand_in(&hub);
     signed_in(&mut host);
@@ -994,8 +1022,8 @@ fn comments_are_read_since_the_last_read_and_profiles_once_a_month() {
     host.now = NOW + 31 * DAY + 3_600;
     host.asked.clear();
     let later = host.refresh::<GitHub>("en");
-    assert_eq!(profiles_asked(&host), ["https://api.github.com/users/octo-reporter"]);
-    assert_eq!(people(&later), ["583301"]);
+    assert_eq!(profiles_asked(&host), ["https://api.github.com/users/octo--reporter"]);
+    assert_eq!(people(&later), ["9990002"]);
 }
 
 #[test]
@@ -1007,16 +1035,16 @@ fn a_renamed_login_stays_one_person_with_its_new_profile() {
     // Five weeks later the commenter, renamed (same account), comments again.
     {
         let mut hub = hub.borrow_mut();
-        let renamed = who(583_303, "octo-renamed");
-        hub.profiles.iter_mut().find(|p| p.who.id == 583_303).unwrap().who = renamed.clone();
+        let renamed = who(9_990_004, "octo--renamed");
+        hub.profiles.iter_mut().find(|p| p.who.id == 9_990_004).unwrap().who = renamed.clone();
         let i = issue_mut(&mut hub, 7_000_040);
         i.comments.push(Said { who: renamed, at: NOW + 35 * DAY, association: "CONTRIBUTOR" });
         i.updated = NOW + 35 * DAY;
     }
     host.now = NOW + 35 * DAY + 60;
     let reply = host.refresh::<GitHub>("en");
-    assert_eq!(reply["contacts"][0]["people"], json!([{ "id": "583303", "name": "octo-renamed", "profiles": ["https://github.com/octo-renamed"] }]), "the same id: the same card, its new profile added by Sioul");
-    assert_eq!(profiles_asked(&host).last(), Some(&"https://api.github.com/users/octo-renamed"));
+    assert_eq!(reply["contacts"][0]["people"], json!([{ "id": "9990004", "name": "octo--renamed", "profiles": ["https://github.com/octo--renamed"] }]), "the same id: the same card, its new profile added by Sioul");
+    assert_eq!(profiles_asked(&host).last(), Some(&"https://api.github.com/users/octo--renamed"));
 }
 
 #[test]
@@ -1025,24 +1053,24 @@ fn activity_older_than_twelve_months_and_people_past_the_bound_get_no_card() {
     let hub = usual();
     {
         let mut hub = hub.borrow_mut();
-        let old = who(583_500, "octo-long-ago");
+        let old = who(9_990_005, "octo--long-ago");
         hub.profiles.push(Profile { who: old.clone(), name: Some("Long Ago"), company: None, email: None });
         issue_mut(&mut hub, 7_000_040).comments.push(said(old, 425 * DAY));
     }
     let mut host = stand_in(&hub);
     signed_in(&mut host);
     let reply = host.refresh::<GitHub>("en");
-    assert!(!people(&reply).contains(&"583500".to_string()));
-    assert!(!profiles_asked(&host).iter().any(|u| u.ends_with("octo-long-ago")));
+    assert!(!people(&reply).contains(&"9990005".to_string()));
+    assert!(!profiles_asked(&host).iter().any(|u| u.ends_with("octo--long-ago")));
     // 2,000 people known already (the memo says so): a newcomer is not read, and counted past the bound.
     let mut memo = memo(&host);
     for n in 0..2_000u64 {
-        memo["p"][format!("{}", 1_000_000 + n)] = json!(NOW / DAY);
+        memo["p"][format!("{}", 9_992_000 + n)] = json!(NOW / DAY);
     }
     host.memo = Some(memo.to_string());
     {
         let mut hub = hub.borrow_mut();
-        let newcomer = who(583_600, "octo-newcomer");
+        let newcomer = who(9_990_006, "octo--newcomer");
         hub.profiles.push(Profile { who: newcomer.clone(), name: None, company: None, email: None });
         let i = issue_mut(&mut hub, 7_000_013);
         i.comments.push(said(newcomer, 0));
@@ -1061,9 +1089,9 @@ fn many_threads_are_read_over_several_runs_each_profile_asked_once() {
     // Sixty assigned issues, each commented on by a different person: more than one run's requests.
     let mut hub = Hub::default();
     for n in 1..=60u64 {
-        let person = who(600_000 + n, &format!("octo-person-{n}"));
+        let person = who(9_991_000 + n, &format!("octo--person-{n}"));
         hub.profiles.push(Profile { who: person.clone(), name: None, company: None, email: None });
-        let mut i = issue(5_000_000 + n, "octo/project", n, false).assigned().commented(said(person, DAY));
+        let mut i = issue(5_000_000 + n, "octo--org/project", n, false).assigned().commented(said(person, DAY));
         i.opener = me();
         hub.issues.push(i);
     }

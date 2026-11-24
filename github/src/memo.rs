@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! What the extension keeps between its runs on one device: Sioul's memo
-//! (door-api.md §4), a text of 65,536 bytes at most, never shared, never
+//! (Sioul's `docs/extensions.md`), a text of 65,536 bytes at most, never shared, never
 //! sent, handed back at the next `refresh`; `null` at any time (a first run,
 //! another device, after Remove). It is not a secret: the token stays in the
 //! extension's secret.
@@ -208,7 +208,7 @@ mod tests {
     use super::*;
 
     fn kept(n: u64, title: &str) -> Kept {
-        Kept { r: "octo/project".into(), n, p: n % 2 == 0, t: title.into(), u: "2026-11-20T10:00:00Z".into(), g: vec!["bug".into()], s: vec!["octo-dev".into()], a: "octo-reporter".into(), b: 583_301, d: "2026-11-10T08:00:00Z".into() }
+        Kept { r: "octo--org/project".into(), n, p: n % 2 == 0, t: title.into(), u: "2026-11-20T10:00:00Z".into(), g: vec!["bug".into()], s: vec!["octo--dev".into()], a: "octo--reporter".into(), b: 9_990_002, d: "2026-11-10T08:00:00Z".into() }
     }
 
     #[test]
@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(Memo::read(Some(&text.replace("\"v\":1", "\"v\":2")), 7), Memo::fresh(7), "another form is none");
         assert_eq!(Memo::read(Some("not json"), 7), Memo::fresh(7));
         assert_eq!(Memo::read(None, 7), Memo::fresh(7));
-        assert_eq!(memo.item("1").map(|item| (item.title, item.state, item.pull, item.author.map(|a| a.id))), Some(("One".to_string(), TaskState::Open, false, Some(583_301))));
+        assert_eq!(memo.item("1").map(|item| (item.title, item.state, item.pull, item.author.map(|a| a.id))), Some(("One".to_string(), TaskState::Open, false, Some(9_990_002))));
         let mut bare = memo.clone();
         bare.i.insert("1".into(), kept(1, "One").bare());
         assert_eq!(bare.item("1"), None, "where it is alone is not enough to hand it");
@@ -256,7 +256,7 @@ mod tests {
         people.c.insert("1".into(), 100);
         people.c.insert("gone".into(), 100);
         for n in 0..2_500i64 {
-            people.p.insert(format!("{}", 1_000_000 + n), 20_000 + n);
+            people.p.insert(format!("{}", 9_992_000 + n), 20_000 + n);
         }
         let text = people.text();
         let read = Memo::read(Some(&text), 7);

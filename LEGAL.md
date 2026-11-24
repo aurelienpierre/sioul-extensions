@@ -389,7 +389,7 @@ GitHub's own terms, and the extension is built to keep them:
   address *of their public profile* (never an address GitHub keeps private behind `noreply`, never the
   address a person gave Git to sign a commit), and the profile's own address; nothing they wrote, no
   picture, no biography, no location. It never reaches beyond the account holder's own threads, never
-  takes a bot or an imported account, stops at 2,000 people, and lets a card the account holder deletes
+  takes an account GitHub marks as a bot, an imported account or the account standing for a deleted one, stops at 2,000 people, and lets a card the account holder deletes
   stay deleted, so that a removal request is honoured once. Under the GDPR, the account holder keeping
   these cards for professional work is the controller (the household exemption of Article 2(2)(c) covers
   only a *"purely personal or household activity"*): the minimisation and storage limitation of Article 5(1)(c)
