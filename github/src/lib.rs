@@ -113,12 +113,20 @@ const SETS: [Set; 4] = [
     Set { id: "mentioned", en: "Mentioning you", fr: "Qui vous mentionnent", why: Why::Mentioned, searches: &["mi", "mp"] },
 ];
 
-/// What the keyring holds: the token, the account's login and number.
+/// What the keyring holds: the token, the account's login and number, and
+/// whether GitHub refused the token (then it is never sent again: only a
+/// new sign-in writes a new one).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Account {
     t: String,
     l: String,
     i: u64,
+    #[serde(default, skip_serializing_if = "refused_not")]
+    x: bool,
+}
+
+fn refused_not(refused: &bool) -> bool {
+    !*refused
 }
 
 impl Extension for GitHub {
@@ -141,7 +149,7 @@ impl Extension for GitHub {
                 let login = user["login"].as_str().filter(|login| items::login_reads(login));
                 match (login, user["id"].as_u64()) {
                     (Some(login), Some(id)) => {
-                        let kept = serde_json::to_string(&Account { t: token, l: login.to_string(), i: id }).unwrap_or_default();
+                        let kept = serde_json::to_string(&Account { t: token, l: login.to_string(), i: id, x: false }).unwrap_or_default();
                         if kept.len() > KEPT_BYTES {
                             Fault::SignIn("the access token is longer than the keyring keeps".into())
                         } else {
@@ -174,6 +182,10 @@ impl Extension for GitHub {
             Err(refused) => return Refreshed { reply: RefreshReply { problem: Some(Fault::from_refused(&refused.0).problem()), ..RefreshReply::default() }, ..Refreshed::default() },
         };
         host.hide(&[&account.t]);
+        if account.x {
+            host.log("refresh: GitHub refused this access token: nothing asked until a new sign-in");
+            return Refreshed::problem(ProblemKind::SignIn, "GitHub refused the access token");
+        }
         let now = host.now();
         let old = Memo::read(call.memo.as_deref(), account.i);
         if old.w > now && old.w <= now + api::LONGEST_WAIT {
@@ -189,7 +201,14 @@ impl Extension for GitHub {
                 // The memo as it came, saying when GitHub may be asked again; nothing else of this run.
                 let memo = match stop {
                     Stop::Limited(until) => Some(Memo { w: until, ..old }.text()),
-                    Stop::Token => None,
+                    Stop::Token => {
+                        // Never sent again: the next refresh asks nothing until a new sign-in.
+                        let marked = serde_json::to_string(&Account { x: true, ..account.clone() }).unwrap_or_default();
+                        if let Err(refused) = client.host.keep_secret(&marked) {
+                            client.host.log(&format!("refresh: the refusal could not be noted: Sioul refused: {}", refused.0));
+                        }
+                        None
+                    }
                 };
                 Refreshed { reply: RefreshReply { problem: Some(fault.problem()), ..RefreshReply::default() }, tasks: Vec::new(), memo, let_go: Vec::new() }
             }

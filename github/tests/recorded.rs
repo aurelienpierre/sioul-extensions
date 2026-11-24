@@ -545,7 +545,7 @@ fn a_refused_token_is_a_sign_in_problem_and_its_words_never_hold_it() {
         let reply = host.sign_in_with::<GitHub>("en", None, &nothing);
         assert_eq!((reply["problem"]["kind"].as_str(), host.asked.len()), (Some("sign-in"), 0), "{nothing:?}");
     }
-    // A token refused at a refresh: a sign-in problem, no task, the memo left as it is.
+    // A token refused at a refresh: a sign-in problem, no task, the memo left as it is, the token marked.
     let mut host = stand_in(&hub);
     host.secret = Some(json!({ "t": wrong, "l": LOGIN, "i": ACCOUNT }).to_string());
     host.memo = Some("kept".into());
@@ -553,6 +553,15 @@ fn a_refused_token_is_a_sign_in_problem_and_its_words_never_hold_it() {
     assert_eq!((reply["problem"]["kind"].as_str(), reply.get("tasks"), reply.get("memo")), (Some("sign-in"), None, None), "{reply}");
     assert_eq!(host.memo.as_deref(), Some("kept"));
     assert!(!host.log.iter().any(|l| l.contains(wrong)) && !reply.to_string().contains(wrong));
+    assert_eq!(serde_json::from_str::<Value>(host.secret.as_ref().unwrap()).unwrap(), json!({ "t": wrong, "l": LOGIN, "i": ACCOUNT, "x": true }));
+    // Never sent again: the next refresh asks nothing, and says sign-in again.
+    host.asked.clear();
+    let again = host.refresh::<GitHub>("en");
+    assert_eq!((again["problem"]["kind"].as_str(), host.asked.len()), (Some("sign-in"), 0));
+    // A new sign-in writes a new token, unmarked; refreshes ask again.
+    host.sign_in_with::<GitHub>("en", None, &[("token", TOKEN)]);
+    assert_eq!(serde_json::from_str::<Value>(host.secret.as_ref().unwrap()).unwrap().get("x"), None);
+    assert_eq!(host.refresh::<GitHub>("en")["problem"], Value::Null);
     // No sign-in kept.
     let mut host = stand_in(&hub);
     assert_eq!(host.refresh::<GitHub>("en")["problem"]["kind"], "sign-in");
