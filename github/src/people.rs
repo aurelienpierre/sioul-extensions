@@ -86,6 +86,13 @@ pub struct Outcome {
     pub line: String,
 }
 
+impl Outcome {
+    /// The set with nobody, when it has no address book: nothing asked.
+    pub fn none(french: bool) -> Self {
+        Self { set: ContactSet { id: SET_ID.into(), name: (if french { FR } else { EN }).into(), people: Vec::new() }, read: Vec::new(), asked: Vec::new(), line: "people: not brought, nothing asked".into() }
+    }
+}
+
 /// A public e-mail address as a card may hold it; never a `noreply` one (GitHub's `…@users.noreply.github.com`, or any address that says it takes no reply).
 fn public_address(text: &str) -> Option<String> {
     let text = text.trim();

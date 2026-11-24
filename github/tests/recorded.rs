@@ -1117,3 +1117,36 @@ fn many_threads_are_read_over_several_runs_each_profile_asked_once() {
     host.refresh::<GitHub>("en");
     assert!(host.asked.iter().all(|r| r.url.contains("/search/")), "then only the searches");
 }
+
+// ---------------------------------------------------------------- what is brought
+
+#[test]
+fn only_the_sets_brought_are_asked_every_set_is_still_handed() {
+    // "assigned" has a list and "people" a book: two searches, people only from the assigned threads.
+    let hub = usual();
+    let mut host = stand_in(&hub);
+    signed_in(&mut host);
+    host.brought = Some(vec!["assigned".into(), "people".into()]);
+    let reply = host.refresh::<GitHub>("en");
+    assert_eq!(searches(&host), 2);
+    assert!(host.asked.iter().filter(|r| r.url.contains("/search/")).all(|r| r.url.contains("assignee")));
+    let sets: Vec<(&str, usize, bool)> = reply["tasks"].as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap(), s["items"].as_array().unwrap().len(), s["whole"].as_bool().unwrap())).collect();
+    assert_eq!(sets, [("assigned", 3, true), ("reviews", 0, false), ("authored", 0, false), ("mentioned", 0, false)], "every set handed, its line shown; nothing let go of those not brought");
+    assert_eq!(people(&reply), ["9990004", "9990002"], "the commenter and the reporter of the assigned threads, not the reviewer of a review");
+    assert!(!host.asked.iter().any(|r| r.url.contains("/tools/")), "nothing asked of the threads of sets not brought");
+    let memo = memo(&host);
+    assert_eq!(memo["l"].as_object().unwrap().keys().collect::<Vec<_>>(), ["assigned"]);
+    // No address book for the people: not one request about them, the set still handed, empty.
+    host.brought = Some(vec!["assigned".into()]);
+    host.memo = None;
+    host.asked.clear();
+    let reply = host.refresh::<GitHub>("en");
+    assert_eq!(host.asked.len(), 2);
+    assert_eq!((reply["contacts"][0]["id"].as_str(), people(&reply).len()), (Some("people"), 0));
+    // Nothing brought at all: nothing asked, nothing said.
+    host.brought = Some(Vec::new());
+    host.asked.clear();
+    let reply = host.refresh::<GitHub>("en");
+    assert_eq!((host.asked.len(), reply["problem"].clone()), (0, Value::Null));
+    assert_eq!(reply["tasks"].as_array().unwrap().len(), 4);
+}

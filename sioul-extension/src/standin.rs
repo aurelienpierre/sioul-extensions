@@ -38,12 +38,16 @@ pub struct StandIn {
     /// [`StandIn::refresh`] call, replaced by the text a reply carries, kept
     /// when it carries none, forgotten by an empty one.
     pub memo: Option<String>,
+    /// The sets that have a list or an address book, handed in each
+    /// [`StandIn::refresh`] call as `brought`; none: the key is left out, as
+    /// an older Sioul does.
+    pub brought: Option<Vec<String>>,
 }
 
 impl StandIn {
     /// A stand-in at `now`, whose web answers nothing (status 0 would not read: every request is refused).
     pub fn new(now: i64) -> Self {
-        Self { now, hosts: Vec::new(), web: Box::new(|_| Answer::new(599, "")), asked: Vec::new(), secret: None, secret_refused: None, sign_in: None, page: None, drawn: 0, opened: Vec::new(), log: Vec::new(), hidden: Vec::new(), memo: None }
+        Self { now, hosts: Vec::new(), web: Box::new(|_| Answer::new(599, "")), asked: Vec::new(), secret: None, secret_refused: None, sign_in: None, page: None, drawn: 0, opened: Vec::new(), log: Vec::new(), hidden: Vec::new(), memo: None, brought: None }
     }
 
     /// A `refresh` call, run as Sioul's engine runs one: the memo kept is
@@ -52,7 +56,10 @@ impl StandIn {
     /// forgotten). A memo past [`crate::MOST_MEMO`] bytes makes the reply
     /// nonsense to Sioul: the stand-in fails the test. Returns the reply.
     pub fn refresh<E: crate::Extension>(&mut self, lang: &str) -> Value {
-        let call = json!({ "interface": crate::INTERFACE, "call": "refresh", "lang": lang, "memo": self.memo });
+        let mut call = json!({ "interface": crate::INTERFACE, "call": "refresh", "lang": lang, "memo": self.memo });
+        if let Some(brought) = &self.brought {
+            call["brought"] = json!(brought);
+        }
         let reply: Value = serde_json::from_str(&crate::run::<E>(self, call.to_string().as_bytes())).unwrap_or(Value::Null);
         match reply.get("memo") {
             Some(Value::String(memo)) if memo.is_empty() => self.memo = None,

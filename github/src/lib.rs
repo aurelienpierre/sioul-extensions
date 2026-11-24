@@ -168,7 +168,7 @@ impl Extension for GitHub {
             return Refreshed::problem(ProblemKind::Unreachable, "GitHub asked to wait");
         }
         let mut client = Client::new(host, account.t.clone());
-        match read(&mut client, &old, now, call.french()) {
+        match read(&mut client, &old, now, call) {
             Ok(refreshed) => refreshed,
             Err(stop) => {
                 let fault = Fault::Stopped(stop);
@@ -337,15 +337,21 @@ struct Counts {
     held: usize,
 }
 
-fn read(client: &mut Client, old: &Memo, now: i64, french: bool) -> Result<Refreshed, Stop> {
-    // 1. The searches, strongest first.
+fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refreshed, Stop> {
+    let french = call.french();
+    // 1. The searches of the sets brought, strongest first.
     let mut data: BTreeMap<String, Item> = BTreeMap::new();
     let mut found: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut complete: BTreeSet<&str> = BTreeSet::new();
     let mut caches: BTreeMap<String, Cached> = BTreeMap::new();
     let mut said: Option<Fault> = None;
-    let mut answered = 0usize;
+    let (mut asked, mut answered) = (0usize, 0usize);
     for (key, query) in SEARCHES {
+        // Only what Sioul writes is asked of GitHub.
+        if !SETS.iter().any(|set| set.searches.contains(&key) && call.brings(set.id)) {
+            continue;
+        }
+        asked += 1;
         // A validator only when the memo can hand every item of its answer again.
         let cached = old.s.get(key).filter(|c| c.k.iter().all(|id| old.item(id).is_some()));
         match search(client, query, cached.map(|c| c.e.as_str()), MOST_PAGES)? {
@@ -381,7 +387,7 @@ fn read(client: &mut Client, old: &Memo, now: i64, french: bool) -> Result<Refre
             }
         }
     }
-    if answered == 0 && said.is_none() {
+    if asked > 0 && answered == 0 && said.is_none() {
         said = Some(Fault::Unreachable("no search answered".into()));
     }
     let set_found = |set: &Set| -> Vec<String> {
@@ -510,10 +516,10 @@ fn read(client: &mut Client, old: &Memo, now: i64, french: bool) -> Result<Refre
     }
     let threads: Vec<people::Thread> = sets_of.iter().filter_map(|(id, sets)| item_of(id).map(|item| people::Thread { item, sets: *sets })).collect();
     let set_ids: Vec<&str> = SETS.iter().map(|set| set.id).collect();
-    let people = people::read(client, &threads, &old.c, &old.p, old.a, now, &set_ids, french)?;
+    let people = if call.brings(people::SET_ID) { people::read(client, &threads, &old.c, &old.p, old.a, now, &set_ids, french)? } else { people::Outcome::none(french) };
 
     // 5. The memo: the validators of searches answered in full, each set's ids handed open, what a task needs of each, when people were read.
-    let mut memo = Memo { f: if complete.len() == SEARCHES.len() { now } else { old.f }, w: 0, s: caches, c: old.c.clone(), p: old.p.clone(), ..Memo::fresh(old.a) };
+    let mut memo = Memo { f: if asked > 0 && complete.len() == asked { now } else { old.f }, w: 0, s: caches, c: old.c.clone(), p: old.p.clone(), ..Memo::fresh(old.a) };
     for id in &people.read {
         memo.c.insert(id.clone(), now);
     }
@@ -521,7 +527,7 @@ fn read(client: &mut Client, old: &Memo, now: i64, french: bool) -> Result<Refre
         memo.p.insert(id.clone(), now.div_euclid(86_400));
     }
     memo.p.retain(|_, day| now.div_euclid(86_400) - *day <= people::FORGOTTEN_DAYS);
-    for (set, (ids, _)) in SETS.iter().zip(&members) {
+    for (set, (ids, _)) in SETS.iter().zip(&members).filter(|(set, _)| call.brings(set.id)) {
         let open: Vec<String> = if set_complete(set) {
             let mut open: Vec<String> = ids.iter().filter(|id| item_of(id).is_some_and(|item| item.state == TaskState::Open)).cloned().collect();
             // Held without its words: still to be asked for at the next run.

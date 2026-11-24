@@ -192,9 +192,20 @@ pub struct Call {
     /// first run, after Remove, or when it handed none back.
     #[serde(default)]
     pub memo: Option<String>,
+    /// On a `refresh` call: the ids of the extension's sets of tasks and
+    /// sets of contacts that have a list or an address book on this device,
+    /// what Sioul writes; none (an older Sioul): all of them. The extension
+    /// asks its service only for those, and still hands every set.
+    #[serde(default)]
+    pub brought: Option<Vec<String>>,
 }
 
 impl Call {
+    /// Whether the set `id` is brought: named in `brought`, or every set when the call names none.
+    pub fn brings(&self, id: &str) -> bool {
+        self.brought.as_ref().is_none_or(|ids| ids.iter().any(|one| one == id))
+    }
+
     /// Whether Sioul speaks French now.
     pub fn french(&self) -> bool {
         self.lang == "fr"
@@ -836,5 +847,12 @@ mod tests {
         host.memo = Some("2".into());
         host.refresh::<Memo>("en");
         assert_eq!(host.memo, None, "an empty memo forgets it");
+        // The sets brought: those named, or all when the call names none.
+        let named: Call = serde_json::from_str(r#"{"interface":1,"call":"refresh","brought":["assigned","people"]}"#).unwrap();
+        assert!(named.brings("assigned") && named.brings("people") && !named.brings("reviews"));
+        let none: Call = serde_json::from_str(r#"{"interface":1,"call":"refresh","brought":[]}"#).unwrap();
+        assert!(!none.brings("assigned"));
+        let older: Call = serde_json::from_str(r#"{"interface":1,"call":"refresh"}"#).unwrap();
+        assert!(older.brings("assigned") && older.brings("anything"));
     }
 }
