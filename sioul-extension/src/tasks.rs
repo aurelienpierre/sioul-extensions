@@ -26,9 +26,20 @@ pub const MOST_LABELS: usize = 32;
 pub const MOST_ASSIGNED: usize = 16;
 /// The most other addresses of one item (`also`).
 pub const MOST_ALSO: usize = 4;
-/// The most bytes (UTF-8) of the memo an extension keeps between its runs:
-/// past it, Sioul takes nothing of the reply.
+/// The most the memo an extension keeps between its runs may weigh,
+/// measured as the next call carries it ([`memo_weight`]): past it, Sioul
+/// takes nothing of the reply.
 pub const MOST_MEMO: usize = 65_536;
+/// The most bytes a call may carry: twice the memo's bound, so that a memo
+/// at its bound always goes back. (Sioul before 24 November 2026 took 65,536.)
+pub const MOST_CALL: usize = 131_072;
+
+/// What a memo weighs in the call that hands it back: its JSON string,
+/// escaped, with its quotes (a `"` or a new line weighs 2, a control
+/// character 6).
+pub fn memo_weight(memo: &str) -> usize {
+    serde_json::to_string(memo).map(|text| text.len()).unwrap_or(usize::MAX)
+}
 /// The most characters of a set's name once cleaned.
 pub const MOST_SET_NAME: usize = 256;
 
@@ -304,6 +315,10 @@ mod tests {
         let done = Task { closed: Some("2026-11-21T09:00:00Z".into()), ..Task::new("o/r#1", "Done", TaskState::Done) };
         assert_eq!(serde_json::to_value(&done).unwrap(), json!({ "id": "o/r#1", "title": "Done", "state": "done", "closed": "2026-11-21T09:00:00Z" }));
         assert_eq!(serde_json::to_value(Task::new("o/r#2", "No", TaskState::Dropped)).unwrap()["state"], "dropped");
+        // A memo weighs what the call carries: its quotes, and each escape.
+        assert_eq!(memo_weight("ab"), 4);
+        assert_eq!(memo_weight(r#"{"a":1}"#), 11);
+        assert_eq!(memo_weight("a\nb\u{1}"), 12);
     }
 
     #[test]

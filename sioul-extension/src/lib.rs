@@ -31,7 +31,7 @@ pub mod wasm;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub use tasks::{Area, MOST_ITEMS, MOST_MEMO, MOST_TASK_SETS, Task, TaskSet, TaskState, Why};
+pub use tasks::{Area, MOST_CALL, MOST_ITEMS, MOST_MEMO, MOST_TASK_SETS, Task, TaskSet, TaskState, Why, memo_weight};
 
 /// The version of Sioul's interface this crate speaks.
 pub const INTERFACE: i32 = 1;
@@ -512,12 +512,12 @@ pub struct Refreshed {
     /// Only for an extension whose manifest says it brings `tasks`;
     /// [`MOST_TASK_SETS`] at most.
     pub tasks: Vec<TaskSet>,
-    /// What the extension keeps between its runs on this device (validators
-    /// of answers, what it listed last, the day of its last full read): Sioul
-    /// keeps it on this device only, never shares, sends nor logs it, and
-    /// hands it back in the next `refresh` call ([`Call::memo`]). A text
-    /// replaces the one kept, `""` forgets it, none leaves it as it is (a
-    /// reply with only a problem loses nothing). [`MOST_MEMO`] bytes at most:
+    /// What the extension keeps between its runs on this device (what it
+    /// listed last, the day of its last full read): Sioul keeps it on this
+    /// device only, never shares, sends nor logs it, and hands it back in the
+    /// next `refresh` call ([`Call::memo`]). A text replaces the one kept,
+    /// `""` forgets it, none leaves it as it is (a reply with only a problem
+    /// loses nothing). [`MOST_MEMO`] at most, weighed escaped ([`memo_weight`]):
     /// past that, Sioul takes nothing of the reply. Not a secret: a token
     /// stays in the secret.
     pub memo: Option<String>,

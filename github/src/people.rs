@@ -34,7 +34,9 @@
 //!   shed what it knows to fit, the bound loosens by that much.
 //! - **Bounded requests**: threads use at most half the requests a run has
 //!   left, and profiles the rest; what does not fit waits for the next run (an
-//!   item's time is written only once its people are all read).
+//!   item's time is written only once its people's profiles are read; a
+//!   thread of more than three pages of comments keeps how far it was read,
+//!   the time of its last comment read, and goes on from there).
 //! - **Counted**: how many people each set's threads hold, as numbers only,
 //!   in the extension's log.
 
@@ -42,7 +44,7 @@ use crate::api::{API, Client, Got, MOST_REQUESTS, Stop};
 use crate::items::{self, Item, Someone};
 use serde_json::Value;
 use sioul_extension::{Contact, ContactSet, url};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// The set's id, stable: the person's choice of address book is kept by it.
 pub const SET_ID: &str = "people";
@@ -67,19 +69,29 @@ pub struct Thread<'a> {
     pub sets: u8,
 }
 
-/// Someone seen in the threads: their latest activity there, its login then, the sets and items they were seen in.
+/// Someone seen in the threads: their latest activity there, its login then,
+/// the sets they were seen in, and in each item their earliest activity (or
+/// that they opened it).
 struct Noted {
     login: String,
     last: i64,
     sets: u8,
-    items: BTreeSet<String>,
+    items: BTreeMap<String, Seen>,
+}
+
+/// Someone's earliest comment or review in an item, or that they opened it.
+#[derive(Clone, Copy)]
+enum Seen {
+    Opened,
+    At(i64),
 }
 
 /// What reading the people came to.
 pub struct Outcome {
     pub set: ContactSet,
-    /// The items whose people are all read now.
-    pub read: Vec<String>,
+    /// The items whose people are read now, with until when: now when all
+    /// of them were, else the time of the last comment read.
+    pub read: Vec<(String, i64)>,
     /// The people whose profile was asked now (read, or no longer there).
     pub asked: Vec<String>,
     /// Numbers for the log.
@@ -124,28 +136,39 @@ fn each(list: &[Value], key: &str, mut note: impl FnMut(Someone, i64)) {
     }
 }
 
-/// Every page (three at most) of a list at `base`: true when it was read in full.
-fn pages(client: &mut Client, base: &str, query: &[(&str, &str)], key: &str, mut note: impl FnMut(Someone, i64)) -> Result<bool, Stop> {
+/// How far a list was read, and the creation time of the last one read in its order (GitHub lists comments by ascending id).
+enum Paged {
+    Whole,
+    /// Three full pages: the list goes on.
+    Bounded(Option<i64>),
+    /// A page did not come.
+    Failed(Option<i64>),
+}
+
+/// Every page (three at most) of a list at `base`.
+fn pages(client: &mut Client, base: &str, query: &[(&str, &str)], key: &str, mut note: impl FnMut(Someone, i64)) -> Result<Paged, Stop> {
+    let mut last = None;
     for page in 1..=MOST_PAGES {
         if !client.may_ask(false) {
-            return Ok(false);
+            return Ok(Paged::Failed(last));
         }
         let page_text = page.to_string();
         let mut pairs: Vec<(&str, &str)> = query.to_vec();
         pairs.extend([("per_page", "100"), ("page", page_text.as_str())]);
-        match client.get(&url::with_query(base, &pairs), None, false)? {
-            Got::Fresh(Value::Array(list), _) => {
+        match client.get(&url::with_query(base, &pairs), false)? {
+            Got::Fresh(Value::Array(list)) => {
                 each(&list, key, &mut note);
+                last = list.last().and_then(|one| one["created_at"].as_str()).and_then(items::seconds).or(last);
                 if list.len() < PAGE {
-                    return Ok(true);
+                    return Ok(Paged::Whole);
                 }
             }
             // The item is gone: nothing more to read of it.
-            Got::Missing => return Ok(true),
-            _ => return Ok(false),
+            Got::Missing => return Ok(Paged::Whole),
+            _ => return Ok(Paged::Failed(last)),
         }
     }
-    Ok(false)
+    Ok(Paged::Bounded(last))
 }
 
 /// The people of `threads`: `read` (each item's last read), `profiles` (each person's last profile day), `me` the account.
@@ -155,21 +178,25 @@ pub fn read(client: &mut Client, threads: &[Thread], read: &BTreeMap<String, i64
     let mut order: Vec<&Thread> = threads.iter().collect();
     order.sort_by(|a, b| b.item.updated.cmp(&a.item.updated).then(a.item.id.cmp(&b.item.id)));
     let mut noted: BTreeMap<u64, Noted> = BTreeMap::new();
-    let note = |noted: &mut BTreeMap<u64, Noted>, someone: Someone, at: i64, thread: &Thread| {
+    let note = |noted: &mut BTreeMap<u64, Noted>, someone: Someone, at: i64, opened: bool, thread: &Thread| {
         if someone.id == me || at < window {
             return;
         }
-        let seen = noted.entry(someone.id).or_insert_with(|| Noted { login: someone.login.clone(), last: at, sets: 0, items: BTreeSet::new() });
+        let seen = noted.entry(someone.id).or_insert_with(|| Noted { login: someone.login.clone(), last: at, sets: 0, items: BTreeMap::new() });
         if at >= seen.last {
             seen.last = at;
             seen.login = someone.login;
         }
         seen.sets |= thread.sets;
-        seen.items.insert(thread.item.id.clone());
+        let here = seen.items.entry(thread.item.id.clone()).or_insert(Seen::At(at));
+        *here = match (*here, opened) {
+            (_, true) | (Seen::Opened, _) => Seen::Opened,
+            (Seen::At(before), false) => Seen::At(before.min(at)),
+        };
     };
     // The threads, the most recently changed first, with half of what this run has left.
     let threads_until = client.asked + MOST_REQUESTS.saturating_sub(client.asked) / 2;
-    let mut whole: Vec<String> = Vec::new();
+    let mut whole: Vec<(String, i64)> = Vec::new();
     for thread in order {
         let item = thread.item;
         let changed = items::seconds(&item.updated).unwrap_or(i64::MAX);
@@ -178,7 +205,7 @@ pub fn read(client: &mut Client, threads: &[Thread], read: &BTreeMap<String, i64
             continue;
         }
         if changed < window {
-            whole.push(item.id.clone());
+            whole.push((item.id.clone(), now));
             continue;
         }
         if client.asked >= threads_until {
@@ -187,17 +214,25 @@ pub fn read(client: &mut Client, threads: &[Thread], read: &BTreeMap<String, i64
         if last.is_none()
             && let (Some(author), Some(at)) = (&item.author, items::seconds(&item.created))
         {
-            note(&mut noted, author.clone(), at, thread);
+            note(&mut noted, author.clone(), at, true, thread);
         }
         let since = sioul_extension::ical::rfc3339(last.unwrap_or(window).max(window));
         let comments = format!("{API}/repos/{}/issues/{}/comments", item.repo, item.number);
-        let mut all = pages(client, &comments, &[("since", &since)], "updated_at", |someone, at| note(&mut noted, someone, at, thread))?;
-        if item.pull && all {
-            let reviews = format!("{API}/repos/{}/pulls/{}/reviews", item.repo, item.number);
-            all = pages(client, &reviews, &[], "submitted_at", |someone, at| note(&mut noted, someone, at, thread))?;
-        }
-        if all {
-            whole.push(item.id.clone());
+        let until = match pages(client, &comments, &[("since", &since)], "updated_at", |someone, at| note(&mut noted, someone, at, false, thread))? {
+            // Read in full, and a pull request's reviews too (their first three pages: GitHub lists them oldest first, with no `since`).
+            Paged::Whole if item.pull => {
+                let reviews = format!("{API}/repos/{}/pulls/{}/reviews", item.repo, item.number);
+                match pages(client, &reviews, &[], "submitted_at", |someone, at| note(&mut noted, someone, at, false, thread))? {
+                    Paged::Whole | Paged::Bounded(_) => Some(now),
+                    Paged::Failed(_) => None,
+                }
+            }
+            Paged::Whole => Some(now),
+            // Not all: as far as the last comment read, so that the next run goes on from there.
+            Paged::Bounded(at) | Paged::Failed(at) => at.filter(|at| last.is_none_or(|before| *at > before)),
+        };
+        if let Some(until) = until {
+            whole.push((item.id.clone(), until));
         }
     }
 
@@ -217,7 +252,8 @@ pub fn read(client: &mut Client, threads: &[Thread], read: &BTreeMap<String, i64
     people.truncate(MOST_PEOPLE);
     let mut contacts: Vec<Contact> = Vec::new();
     let mut asked: Vec<String> = Vec::new();
-    let mut blocked: BTreeSet<String> = BTreeSet::new();
+    // For each item, the earliest activity of someone whose profile waits (or that they opened it): the item is read on only up to just before it.
+    let mut blocked: BTreeMap<String, Seen> = BTreeMap::new();
     let (mut recent, mut waiting, mut past_bound) = (0usize, 0usize, past_bound);
     let mut known = profiles.values().filter(|day| today - **day <= FORGOTTEN_DAYS).count();
     for (id, seen) in people {
@@ -233,9 +269,9 @@ pub fn read(client: &mut Client, threads: &[Thread], read: &BTreeMap<String, i64
             }
             known += 1;
         }
-        let got = if client.may_ask(false) { Some(client.get(&format!("{API}/users/{}", seen.login), None, false)?) } else { None };
+        let got = if client.may_ask(false) { Some(client.get(&format!("{API}/users/{}", seen.login), false)?) } else { None };
         match got {
-            Some(Got::Fresh(profile, _)) => {
+            Some(Got::Fresh(profile)) => {
                 asked.push(id.to_string());
                 if let Some(contact) = person(&profile, id).and_then(Contact::bounded) {
                     contacts.push(contact);
@@ -245,11 +281,29 @@ pub fn read(client: &mut Client, threads: &[Thread], read: &BTreeMap<String, i64
             Some(Got::Missing) => asked.push(id.to_string()),
             _ => {
                 waiting += 1;
-                blocked.extend(seen.items);
+                for (item, here) in seen.items {
+                    let merged = match (blocked.get(&item).copied(), here) {
+                        (Some(Seen::Opened), _) | (_, Seen::Opened) => Seen::Opened,
+                        (Some(Seen::At(a)), Seen::At(b)) => Seen::At(a.min(b)),
+                        (None, here) => here,
+                    };
+                    blocked.insert(item, merged);
+                }
             }
         }
     }
-    let read_now: Vec<String> = whole.into_iter().filter(|id| !blocked.contains(id)).collect();
+    let read_now: Vec<(String, i64)> = whole
+        .into_iter()
+        .filter_map(|(id, until)| match blocked.get(&id) {
+            None => Some((id, until)),
+            // Its opener waits: the next run reads it again from where it was.
+            Some(Seen::Opened) => None,
+            Some(Seen::At(at)) => {
+                let until = until.min(at - 1);
+                read.get(&id).is_none_or(|before| until > *before).then_some((id, until))
+            }
+        })
+        .collect();
     let counts: Vec<String> = set_ids.iter().zip(&per_set).map(|(set, count)| format!("{set} {count}")).collect();
     let line = format!(
         "people seen in the threads read: {}, {in_all} in all; {} profile(s) read, {recent} read this month already, {waiting} waiting for the next run, {past_bound} past the bound of {MOST_PEOPLE}",

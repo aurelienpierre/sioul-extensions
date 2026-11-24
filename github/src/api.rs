@@ -5,10 +5,10 @@
 //! token as a bearer, GitHub's media type, the API version the extension was
 //! written for, and the extension's own name.
 //!
-//! - **A validator** (`If-None-Match` with the `ETag` of the last answer)
-//!   rides on a request when the memo kept one: GitHub answers `304 Not
-//!   Modified`, which does not count against its rate limit when the request
-//!   is authorised.
+//! - **No validator**: GitHub's search answers carry no `ETag`, so each is
+//!   read whole; a refresh's usual cost is its searches (seven when every
+//!   set is brought), counted against GitHub's thirty searches a minute and
+//!   its 5,000 requests an hour.
 //! - **GitHub's limits are obeyed exactly** (its "Rate limits for the REST
 //!   API"): an answer saying `x-ratelimit-remaining: 0`, or carrying
 //!   `retry-after`, or a refusal that names the rate limit, ends the run at
@@ -43,9 +43,9 @@ pub const LONGEST_WAIT: i64 = 86_400;
 /// What a request came to, short of a stop.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Got {
-    /// 200: the body as JSON, and its validator.
-    Fresh(Value, Option<String>),
-    /// 304: the same as the validator's answer.
+    /// 200: the body as JSON.
+    Fresh(Value),
+    /// 304, which nothing asks for (no request carries a validator).
     Unchanged,
     /// A redirect to another address of GitHub's API (an issue transferred).
     Moved(String),
@@ -70,16 +70,15 @@ pub enum Stop {
 pub struct Client<'h> {
     pub host: &'h mut dyn Host,
     token: String,
-    /// Requests made, searches among them, and answers `304` among them.
+    /// Requests made, and searches among them.
     pub asked: usize,
     pub searched: usize,
-    pub unchanged: usize,
 }
 
 impl<'h> Client<'h> {
     pub fn new(host: &'h mut dyn Host, token: String) -> Self {
         host.hide(&[&token]);
-        Self { host, token, asked: 0, searched: 0, unchanged: 0 }
+        Self { host, token, asked: 0, searched: 0 }
     }
 
     /// Whether one more request (a search, when `search`) stays within this call's bounds.
@@ -87,16 +86,13 @@ impl<'h> Client<'h> {
         self.asked < MOST_REQUESTS && (!search || self.searched < MOST_SEARCHES)
     }
 
-    /// One `GET` of `url` (on `api.github.com`), with `validator` as `If-None-Match`.
-    pub fn get(&mut self, url: &str, validator: Option<&str>, search: bool) -> Result<Got, Stop> {
-        let mut request = Request::get(url)
+    /// One `GET` of `url` (on `api.github.com`), a search when `search`.
+    pub fn get(&mut self, url: &str, search: bool) -> Result<Got, Stop> {
+        let request = Request::get(url)
             .header("Authorization", &format!("Bearer {}", self.token))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", VERSION)
             .header("User-Agent", AGENT);
-        if let Some(validator) = validator.filter(|v| !v.is_empty()) {
-            request = request.header("If-None-Match", validator);
-        }
         self.asked += 1;
         if search {
             self.searched += 1;
@@ -111,13 +107,10 @@ impl<'h> Client<'h> {
         }
         Ok(match answer.status {
             200 => match answer.json() {
-                Some(body) => Got::Fresh(body, answer.header("etag").map(str::to_string)),
+                Some(body) => Got::Fresh(body),
                 None => Got::Failed(200, "an answer that is not JSON".into()),
             },
-            304 => {
-                self.unchanged += 1;
-                Got::Unchanged
-            }
+            304 => Got::Unchanged,
             301 | 302 | 307 | 308 => match answer.header("location").filter(|to| sioul_extension::url::https_host(to).as_deref() == Some("api.github.com")) {
                 Some(to) => Got::Moved(to.to_string()),
                 None => Got::Failed(answer.status, "moved, but not to GitHub's API".into()),

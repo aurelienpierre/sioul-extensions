@@ -16,9 +16,9 @@
 //!    always apart (GitHub refuses a fine-grained token's search that could
 //!    mix them), each `is:open … archived:false`, sorted by their last change,
 //!    100 a page: assigned to you (two), your review asked (one, pull
-//!    requests), opened by you (two), mentioning you (two). Each carries the
-//!    validator the memo kept: an answer `304` hands the same items again and
-//!    costs nothing on GitHub's rate limit.
+//!    requests), opened by you (two), mentioning you (two); only those of the
+//!    sets brought (the call's `brought`). GitHub's search answers carry no
+//!    validator: each is read whole.
 //! 2. **Four sets**, in this order, strongest first: `assigned`, `reviews`,
 //!    `authored`, `mentioned`; an item in several is the same item in each,
 //!    with its strongest reason. A set is `whole` only when each of its
@@ -50,7 +50,7 @@ mod recorded;
 
 use api::{API, Client, Got, Stop};
 use items::Item;
-use memo::{Cached, Kept, Memo};
+use memo::{Memo, Where};
 use serde::{Deserialize, Serialize};
 use sioul_extension::{Call, Extension, Host, Problem, ProblemKind, RefreshReply, Refreshed, SignInReply, TaskSet, TaskState, Why, url};
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,9 +122,9 @@ impl Extension for GitHub {
             return SignInReply::Problem(Problem::new(ProblemKind::SignIn, "what was pasted does not read as an access token"));
         }
         let mut client = Client::new(host, token.clone());
-        let got = client.get(&format!("{API}/user"), None, false);
+        let got = client.get(&format!("{API}/user"), false);
         let fault = match got {
-            Ok(Got::Fresh(user, _)) => {
+            Ok(Got::Fresh(user)) => {
                 let login = user["login"].as_str().filter(|login| items::login_reads(login));
                 match (login, user["id"].as_u64()) {
                     (Some(login), Some(id)) => {
@@ -188,10 +188,8 @@ impl Extension for GitHub {
 
 /// What a search came to.
 enum Searched {
-    /// `304`: the items the memo kept for it.
-    Unchanged,
-    /// Its items, whether they are all it holds, and its first page's validator.
-    Fresh { items: Vec<Item>, whole: bool, validator: Option<String> },
+    /// Its items, and whether they are all it holds.
+    Fresh { items: Vec<Item>, whole: bool },
     /// Not read: a problem worth saying, when the person can mend it or the extension needs an update.
     Failed(Option<Fault>),
 }
@@ -201,23 +199,18 @@ fn search_address(query: &str, page: usize) -> String {
     url::with_query(&format!("{API}/search/issues"), &[("q", query), ("sort", "updated"), ("order", "desc"), ("per_page", &PAGE.to_string()), ("page", &page.to_string())])
 }
 
-/// Every page of a search (`pages` at most), the first with `validator`.
-fn search(client: &mut Client, query: &str, validator: Option<&str>, pages: usize) -> Result<Searched, Stop> {
+/// Every page of a search (`pages` at most). GitHub's search answers carry no validator: each is read whole.
+fn search(client: &mut Client, query: &str, pages: usize) -> Result<Searched, Stop> {
     let mut items = Vec::new();
     let mut whole = true;
-    let mut first_validator = None;
     for page in 1..=pages {
         if !client.may_ask(true) {
             whole = false;
             break;
         }
-        let got = client.get(&search_address(query, page), if page == 1 { validator } else { None }, true)?;
+        let got = client.get(&search_address(query, page), true)?;
         match got {
-            Got::Unchanged if page == 1 => return Ok(Searched::Unchanged),
-            Got::Fresh(body, tag) => {
-                if page == 1 {
-                    first_validator = tag;
-                }
+            Got::Fresh(body) => {
                 let Some(list) = body["items"].as_array() else {
                     if page == 1 {
                         return Ok(Searched::Failed(Some(Fault::Changed("a search's answer holds no items".into()))));
@@ -255,7 +248,7 @@ fn search(client: &mut Client, query: &str, validator: Option<&str>, pages: usiz
                 let why = match &other {
                     Got::Failed(status, said) => format!("GitHub answered {status} {said}"),
                     Got::Unanswered(why) => format!("Sioul refused: {why}"),
-                    Got::Unchanged => "an answer 304 that was not asked for".into(),
+                    Got::Unchanged => "an answer 304, which nothing asked for".into(),
                     Got::Moved(_) => "a redirect".into(),
                     Got::Missing => "GitHub answered 404".into(),
                     Got::Fresh(..) => "an answer that does not read".into(),
@@ -270,7 +263,7 @@ fn search(client: &mut Client, query: &str, validator: Option<&str>, pages: usiz
             }
         }
     }
-    Ok(Searched::Fresh { items, whole, validator: first_validator })
+    Ok(Searched::Fresh { items, whole })
 }
 
 // ---------------------------------------------------------------- what left a set
@@ -280,7 +273,8 @@ enum Fate {
     /// Handed as it is now: closed, or open and changed a moment ago; with
     /// the addresses it had before it moved.
     Handed(Item, Vec<String>),
-    /// Handed as last kept: it could not be asked for this run.
+    /// Held: it could not be asked for this run, nor said (the memo keeps no
+    /// words): its set does not say it is whole, so nothing is let go.
     AsKept,
     /// Left out: Sioul lets its task go.
     Gone,
@@ -289,23 +283,23 @@ enum Fate {
 }
 
 /// An item asked for by its number (one redirect followed).
-fn check(client: &mut Client, kept: &Kept, listed: &BTreeSet<String>, now: i64) -> Result<Fate, Stop> {
+fn check(client: &mut Client, kept: &Where, listed: &BTreeSet<String>, now: i64) -> Result<Fate, Stop> {
     // The memo is the device's, read as any answer is: a repository's name goes into a path only once it reads as one.
     if items::repo_of(&format!("{API}/repos/{}", kept.r)).is_none() || kept.n == 0 {
         return Ok(Fate::Gone);
     }
     let before = vec![items::page(&kept.r, kept.n, false), items::page(&kept.r, kept.n, true)];
-    let mut got = client.get(&format!("{API}/repos/{}/issues/{}", kept.r, kept.n), None, false)?;
+    let mut got = client.get(&format!("{API}/repos/{}/issues/{}", kept.r, kept.n), false)?;
     let mut moved = false;
     if let Got::Moved(to) = got.clone() {
         if !client.may_ask(false) {
             return Ok(Fate::AsKept);
         }
         moved = true;
-        got = client.get(&to, None, false)?;
+        got = client.get(&to, false)?;
     }
     Ok(match got {
-        Got::Fresh(body, _) => match items::read(&body) {
+        Got::Fresh(body) => match items::read(&body) {
             None => Fate::AsKept,
             Some(item) => {
                 let before = if moved { before } else { Vec::new() };
@@ -343,7 +337,6 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
     let mut data: BTreeMap<String, Item> = BTreeMap::new();
     let mut found: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut complete: BTreeSet<&str> = BTreeSet::new();
-    let mut caches: BTreeMap<String, Cached> = BTreeMap::new();
     let mut said: Option<Fault> = None;
     let (mut asked, mut answered) = (0usize, 0usize);
     for (key, query) in SEARCHES {
@@ -352,22 +345,8 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
             continue;
         }
         asked += 1;
-        // A validator only when the memo can hand every item of its answer again.
-        let cached = old.s.get(key).filter(|c| c.k.iter().all(|id| old.item(id).is_some()));
-        match search(client, query, cached.map(|c| c.e.as_str()), MOST_PAGES)? {
-            Searched::Unchanged => {
-                answered += 1;
-                let cached = cached.cloned().unwrap_or_default();
-                for id in &cached.k {
-                    if let Some(item) = old.item(id) {
-                        data.entry(id.clone()).or_insert(item);
-                    }
-                }
-                found.insert(key, cached.k.clone());
-                complete.insert(key);
-                caches.insert(key.to_string(), cached);
-            }
-            Searched::Fresh { items, whole, validator } => {
+        match search(client, query, MOST_PAGES)? {
+            Searched::Fresh { items, whole } => {
                 answered += 1;
                 let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
                 for item in items {
@@ -375,9 +354,6 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
                 }
                 if whole {
                     complete.insert(key);
-                    if let Some(e) = validator {
-                        caches.insert(key.to_string(), Cached { e, k: ids.clone() });
-                    }
                 }
                 found.insert(key, ids);
             }
@@ -419,7 +395,7 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
                 continue;
             }
             let query = format!("is:closed is:{kind} involves:@me archived:false updated:>={since}");
-            if let Searched::Fresh { items, .. } = search(client, &query, None, 1)? {
+            if let Searched::Fresh { items, .. } = search(client, &query, 1)? {
                 for item in items.into_iter().filter(|item| item.state != TaskState::Open && missing.contains_key(&item.id)) {
                     fates.insert(item.id.clone(), Fate::Handed(item, Vec::new()));
                 }
@@ -450,7 +426,7 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
     for set in &SETS {
         let mut ids = set_found(set);
         let mut whole = set_complete(set);
-        for (id, fate) in fates.iter().filter(|(id, _)| missing.get(*id).is_some_and(|sets| sets.contains(&set.id))) {
+        for (_, fate) in fates.iter().filter(|(id, _)| missing.get(*id).is_some_and(|sets| sets.contains(&set.id))) {
             match fate {
                 Fate::Handed(item, before) => {
                     if !ids.contains(&item.id) {
@@ -461,16 +437,8 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
                     }
                     handed.insert(item.id.clone(), item.clone());
                 }
-                Fate::AsKept => match old.item(id) {
-                    Some(item) => {
-                        if !ids.contains(id) {
-                            ids.push(id.clone());
-                        }
-                        handed.entry(id.clone()).or_insert(item);
-                    }
-                    // Not enough kept to say it: the set cannot say it is whole.
-                    None => whole = false,
-                },
+                // Held, not said: the set cannot say it is whole.
+                Fate::AsKept => whole = false,
                 Fate::Moved(new, before) => {
                     also.entry(new.clone()).or_default().extend(before.iter().cloned());
                 }
@@ -516,13 +484,11 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
     }
     let threads: Vec<people::Thread> = sets_of.iter().filter_map(|(id, sets)| item_of(id).map(|item| people::Thread { item, sets: *sets })).collect();
     let set_ids: Vec<&str> = SETS.iter().map(|set| set.id).collect();
-    let people = if call.brings(people::SET_ID) { people::read(client, &threads, &old.c, &old.p, old.a, now, &set_ids, french)? } else { people::Outcome::none(french) };
+    let people_read: BTreeMap<String, i64> = old.i.iter().filter(|(_, at)| at.c != 0).map(|(id, at)| (id.clone(), at.c)).collect();
+    let people = if call.brings(people::SET_ID) { people::read(client, &threads, &people_read, &old.p, old.a, now, &set_ids, french)? } else { people::Outcome::none(french) };
 
-    // 5. The memo: the validators of searches answered in full, each set's ids handed open, what a task needs of each, when people were read.
-    let mut memo = Memo { f: if asked > 0 && complete.len() == asked { now } else { old.f }, w: 0, s: caches, c: old.c.clone(), p: old.p.clone(), ..Memo::fresh(old.a) };
-    for id in &people.read {
-        memo.c.insert(id.clone(), now);
-    }
+    // 5. The memo: each set's ids handed open, where each is, and when its people and each profile were read.
+    let mut memo = Memo { f: if asked > 0 && complete.len() == asked { now } else { old.f }, w: 0, p: old.p.clone(), ..Memo::fresh(old.a) };
     for id in &people.asked {
         memo.p.insert(id.clone(), now.div_euclid(86_400));
     }
@@ -551,22 +517,26 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
             memo.l.insert(set.id.to_string(), open);
         }
     }
-    let named: BTreeSet<String> = memo.s.values().flat_map(|c| c.k.iter()).chain(memo.l.values().flatten()).cloned().collect();
+    // Where each listed item is, and until when its people were read (this run's progress, else the last).
+    let progress: BTreeMap<&String, i64> = people.read.iter().map(|(id, until)| (id, *until)).collect();
+    let named: BTreeSet<String> = memo.l.values().flatten().cloned().collect();
     for id in named {
+        let before = old.i.get(&id).map(|at| at.c).unwrap_or(0);
+        let c = progress.get(&id).copied().unwrap_or(before).max(before);
         match item_of(&id) {
             Some(item) => {
-                memo.i.insert(id, Kept::of(item));
+                memo.i.insert(id, Where { r: item.repo.clone(), n: item.number, p: item.pull, c });
             }
             None => {
-                if let Some(kept) = old.i.get(&id) {
-                    memo.i.insert(id, kept.clone());
+                if let Some(at) = old.i.get(&id) {
+                    memo.i.insert(id, Where { c, ..at.clone() });
                 }
             }
         }
     }
 
     client.host.log(&format!(
-        "refresh: {}; {} left a set: {} closed, {} gone, {} held for the next run ({} asked by number); {} request(s), {} unchanged",
+        "refresh: {}; {} left a set: {} closed, {} gone, {} held for the next run ({} asked by number); {} request(s), {} of them searches",
         lines.join(", "),
         fates.len(),
         counts.closed,
@@ -574,7 +544,7 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call) -> Result<Refres
         counts.held,
         counts.checked,
         client.asked,
-        client.unchanged
+        client.searched
     ));
     client.host.log(&format!("refresh: {}", people.line));
     if let Some(fault) = &said {

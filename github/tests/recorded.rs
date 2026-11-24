@@ -11,8 +11,8 @@
 //! `tests/recorded/` holds a user and a search page as the documentation
 //! writes them). The stand-in reads each search's qualifiers as GitHub does
 //! (refusing, as GitHub does a fine-grained token's, a search that could mix
-//! issues and pull requests), sorts and pages its answers, answers `304` to
-//! a request whose validator is its answer's `ETag`, says its rate limit in
+//! issues and pull requests), sorts and pages its answers, gives a search's
+//! answer no `ETag` (as GitHub does), says its rate limit in
 //! GitHub's headers, and answers only the hosts the repository's manifest
 //! names, as Sioul does.
 
@@ -377,7 +377,10 @@ impl Hub {
                 })
                 .collect();
             let incomplete = self.incomplete.iter().any(|w| query.contains(w));
-            return fresh(self, json!({ "total_count": total, "incomplete_results": incomplete, "items": items }).to_string());
+            // GitHub's search answers carry no validator.
+            let mut answer = self.headers(200, &json!({ "total_count": total, "incomplete_results": incomplete, "items": items }).to_string(), false);
+            answer.headers.push(("cache-control".into(), "no-cache".into()));
+            return answer;
         }
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let page_of = |list: Vec<Value>| -> String {
@@ -626,20 +629,22 @@ fn a_recorded_search_page_reads_as_github_writes_it() {
 }
 
 #[test]
-fn a_run_where_everything_answers_304_costs_nothing_and_hands_the_same() {
+fn a_second_run_reads_the_seven_searches_whole_and_asks_nothing_more() {
     let hub = usual();
     let mut host = stand_in(&hub);
     signed_in(&mut host);
     let first = host.refresh::<GitHub>("en");
     let kept = host.memo.clone().expect("a memo");
-    assert!(kept.len() <= sioul_extension::MOST_MEMO);
-    assert!(!kept.contains(TOKEN) && !kept.contains("Invented for tests"), "never the token, never a body");
+    assert!(sioul_extension::memo_weight(&kept) <= crate::memo::BUDGET);
+    for never in [TOKEN, "Invented for tests", "Invented issue", "bug", "octo--reporter", "Octo Reporter"] {
+        assert!(!kept.contains(never), "the memo keeps no word: {never}");
+    }
     host.asked.clear();
     let second = host.refresh::<GitHub>("en");
     assert_eq!(second["tasks"], first["tasks"], "the same sets, the same items");
-    assert_eq!(host.asked.len(), 7);
-    assert!(host.asked.iter().all(|r| r.headers.iter().any(|(n, _)| n == "If-None-Match")), "every search carried its validator");
-    assert!(host.log.iter().any(|l| l.contains("7 request(s), 7 unchanged")), "nothing asked of the people either: {:?}", host.log);
+    assert_eq!(host.asked.len(), 7, "the seven searches, each read whole (GitHub gives them no validator), nothing else");
+    assert!(host.asked.iter().all(|r| !r.headers.iter().any(|(n, _)| n == "If-None-Match")));
+    assert!(host.log.iter().any(|l| l.contains("7 request(s), 7 of them searches")), "nothing asked of the people either: {:?}", host.log);
     // A memo another account left is none: everything is asked afresh, nothing of it handed.
     host.memo = Some(kept.replace(&format!("\"a\":{ACCOUNT}"), "\"a\":1"));
     host.asked.clear();
@@ -790,7 +795,7 @@ fn a_search_answered_incomplete_or_past_github_s_thousand_leaves_its_set_not_who
     let again = host.refresh::<GitHub>("en");
     assert_eq!(set(&again, "reviews")["whole"], false);
     assert!(by_number(&host).is_empty());
-    assert_eq!(memo(&host)["l"]["reviews"], json!(["7000020"]), "carried until its set is read in full");
+    assert_eq!(memo(&host)["l"]["reviews"], json!([7_000_020]), "carried until its set is read in full");
     assert_eq!(memo(&host)["f"], json!(null), "no full read yet: no closures' day");
 }
 
@@ -802,7 +807,7 @@ fn a_second_page_is_read_and_a_search_github_answers_422_leaves_its_set_not_whol
     let reply = host.refresh::<GitHub>("en");
     assert_eq!((ids(&reply, "assigned").len(), set(&reply, "assigned")["whole"].as_bool()), (150, Some(true)));
     assert_eq!(host.asked.iter().filter(|r| r.url.contains("assignee") && r.url.contains("is%3Aissue")).count(), 2, "two pages");
-    assert!(host.memo.as_ref().unwrap().len() <= sioul_extension::MOST_MEMO);
+    assert!(sioul_extension::memo_weight(host.memo.as_ref().unwrap()) <= crate::memo::BUDGET);
     // GitHub refusing a search's words (422): its set is not whole, and the extension says it needs an update.
     let mut refused = Answer::new(422, r#"{"message":"Validation Failed","errors":[{"message":"The listed users cannot be searched."}]}"#);
     refused.headers = vec![("x-ratelimit-remaining".into(), "29".into())];
@@ -849,7 +854,7 @@ fn a_rate_limit_mid_run_stops_it_hands_nothing_and_asks_nothing_before_the_reset
     assert_eq!((reply["problem"]["kind"].as_str(), reply.get("tasks")), (Some("unreachable"), None), "nothing handed: {reply}");
     assert_eq!(host.asked.len(), 4, "stopped at the refusal");
     assert_eq!(memo(&host)["w"], json!(NOW + 1800), "no request before x-ratelimit-reset");
-    assert_eq!((memo(&host)["s"].clone(), memo(&host)["l"].clone()), (before["s"].clone(), before["l"].clone()), "nothing else of the stopped run kept");
+    assert_eq!((memo(&host)["l"].clone(), memo(&host)["i"].clone()), (before["l"].clone(), before["i"].clone()), "nothing else of the stopped run kept");
     // Before the reset: not a single request.
     host.asked.clear();
     host.now = NOW + 1700;
@@ -878,7 +883,7 @@ fn a_secondary_limit_s_retry_after_is_obeyed() {
 
 #[test]
 fn many_items_leaving_at_once_are_asked_for_twenty_a_run() {
-    // Thirty reviews given two hours ago, none closed: the closures' search finds none; twenty asked by number, ten held.
+    // Thirty reviews given two hours ago, none closed: the closures' search finds none; twenty asked by number, ten held for the next run.
     let hub = Rc::new(RefCell::new(Hub { issues: (1..=30).map(|n| issue(9_000_000 + n, "octo--org/tools", n, true).review()).collect(), ..Hub::default() }));
     let (mut host, reply) = after(&hub, |hub| {
         for pr in hub.issues.iter_mut() {
@@ -887,12 +892,12 @@ fn many_items_leaving_at_once_are_asked_for_twenty_a_run() {
         }
     });
     assert_eq!(by_number(&host).len(), 20, "twenty a run");
-    assert_eq!(ids(&reply, "reviews").len(), 10, "the ten not asked are held as they were, for the next run");
-    assert_eq!(set(&reply, "reviews")["whole"], true);
+    assert_eq!(ids(&reply, "reviews").len(), 0, "the twenty asked, open for two hours, are let go; the ten not asked cannot be said");
+    assert_eq!(set(&reply, "reviews")["whole"], false, "ten held: nothing let go this run");
     assert!(host.asked.len() <= 95 && searches(&host) <= 30);
     host.asked.clear();
     let next = host.refresh::<GitHub>("en");
-    assert_eq!(ids(&next, "reviews").len(), 0, "the next run asks for the rest");
+    assert_eq!((ids(&next, "reviews").len(), set(&next, "reviews")["whole"].as_bool()), (0, Some(true)), "the next run asks for the rest");
     assert_eq!(by_number(&host).len(), 10);
 }
 
@@ -1064,8 +1069,9 @@ fn activity_older_than_twelve_months_and_people_past_the_bound_get_no_card() {
     assert!(!profiles_asked(&host).iter().any(|u| u.ends_with("octo--long-ago")));
     // 2,000 people known already (the memo says so): a newcomer is not read, and counted past the bound.
     let mut memo = memo(&host);
+    let today = (NOW / DAY).to_string();
     for n in 0..2_000u64 {
-        memo["p"][format!("{}", 9_992_000 + n)] = json!(NOW / DAY);
+        memo["p"][&today].as_array_mut().unwrap().push(json!(9_992_000 + n));
     }
     host.memo = Some(memo.to_string());
     {
@@ -1149,4 +1155,65 @@ fn only_the_sets_brought_are_asked_every_set_is_still_handed() {
     let reply = host.refresh::<GitHub>("en");
     assert_eq!((host.asked.len(), reply["problem"].clone()), (0, Value::Null));
     assert_eq!(reply["tasks"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn a_thread_of_many_comments_is_read_on_from_where_the_last_run_stopped() {
+    // 350 comments on one assigned issue, by five people: three pages a run.
+    let hub = usual();
+    {
+        let mut hub = hub.borrow_mut();
+        for n in 0..5u64 {
+            hub.profiles.push(Profile { who: who(9_993_000 + n, &format!("octo--writer-{n}")), name: None, company: None, email: None });
+        }
+        for n in 0..350i64 {
+            let person = who(9_993_000 + (n % 5) as u64, &format!("octo--writer-{}", n % 5));
+            issue_mut(&mut hub, 7_000_012).comments.push(Said { who: person, at: NOW - 20 * DAY + n * 60, association: "CONTRIBUTOR" });
+        }
+        issue_mut(&mut hub, 7_000_012).updated = NOW - DAY;
+    }
+    let mut host = stand_in(&hub);
+    signed_in(&mut host);
+    host.refresh::<GitHub>("en");
+    let pages: Vec<String> = host.asked.iter().filter(|r| r.url.contains("/issues/12/comments")).map(|r| r.url.clone()).collect();
+    assert_eq!(pages.len(), 3, "three pages a run");
+    let until = memo(&host)["i"].as_array().unwrap().iter().find(|e| e[0] == 7_000_012).unwrap()[4].as_i64().unwrap();
+    // The issue's three earlier comments come first in GitHub's order (ascending ids): the 300th read is the 297th writer's.
+    assert_eq!(until, NOW - 20 * DAY + 296 * 60, "as far as the last comment read");
+    // The next run goes on from there, not from twelve months back.
+    host.asked.clear();
+    host.now = NOW + 3_600;
+    host.refresh::<GitHub>("en");
+    let next: Vec<&Request> = host.asked.iter().filter(|r| r.url.contains("/issues/12/comments")).collect();
+    assert_eq!(url::query_value(&next[0].url, "since").as_deref(), Some(sioul_extension::ical::rfc3339(until).as_str()));
+    assert_eq!(next.len(), 1, "what is left, on one page");
+}
+
+#[test]
+fn a_thread_goes_on_to_just_before_the_first_comment_of_someone_still_waiting() {
+    // A hundred and twenty new people on one issue: their profiles cannot all be read in one run.
+    let hub = usual();
+    {
+        let mut hub = hub.borrow_mut();
+        for n in 0..120i64 {
+            let person = who(9_994_000 + n as u64, &format!("octo--waiting-{n}"));
+            hub.profiles.push(Profile { who: person.clone(), name: None, company: None, email: None });
+            issue_mut(&mut hub, 7_000_012).comments.push(Said { who: person, at: NOW - 10 * DAY + n * 60, association: "CONTRIBUTOR" });
+        }
+        issue_mut(&mut hub, 7_000_012).updated = NOW - DAY;
+    }
+    let mut host = stand_in(&hub);
+    signed_in(&mut host);
+    let mut handed: BTreeSet<String> = BTreeSet::new();
+    let mut sinces: Vec<String> = Vec::new();
+    for run in 0..4 {
+        host.asked.clear();
+        host.now = NOW + run * 3_600;
+        let reply = host.refresh::<GitHub>("en");
+        handed.extend(people(&reply));
+        // The first page's `since`, each run that read the thread.
+        sinces.extend(host.asked.iter().find(|r| r.url.contains("/issues/12/comments")).map(|r| url::query_value(&r.url, "since").unwrap()));
+    }
+    assert_eq!(handed.iter().filter(|id| id.starts_with("9994")).count(), 120, "everyone, over the runs");
+    assert_eq!(sinces, ["2025-11-22T10:00:00Z", "2026-11-12T09:59:59Z"], "twelve months back, then from just before the first comment of someone who waited; then nothing more to read");
 }

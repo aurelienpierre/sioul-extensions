@@ -368,9 +368,10 @@ GitHub's own terms, and the extension is built to keep them:
   accesses GitHub."* They warn that *"Abuse or excessively frequent requests to GitHub via the API may
   result in the temporary or permanent suspension of your Account's access to the API"*, and that *"You
   may not share API tokens to exceed GitHub's rate limitations."* The extension makes its requests one
-  after the other, asks with the validator of each last answer (an unchanged answer does not count
-  against the rate limit), bounds each refresh (thirty searches and ninety-five requests at most), and
-  stops at GitHub's rate limit until the time GitHub gives. Each person uses their own token; none is
+  after the other, asks only for the sets that have a list (seven searches a refresh when all four do,
+  every three hours or at most every fifteen minutes when GitHub's mail arrives), bounds each refresh
+  (thirty searches, ninety-five requests and two minutes of people at most), and stops at GitHub's rate
+  limit until the time GitHub gives. Each person uses their own token; none is
   shared.
 - **Read only, and the least rights.** Every request is a `GET`. The token Sioul helps make holds three
   rights, all read-only (Issues, Pull requests, Metadata), on the repositories the account holder

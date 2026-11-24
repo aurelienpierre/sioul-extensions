@@ -53,18 +53,22 @@ impl StandIn {
     /// A `refresh` call, run as Sioul's engine runs one: the memo kept is
     /// handed in (`null` when there is none), and the reply's memo taken as
     /// Sioul takes it (absent or `null`: kept; a text: in its place; `""`:
-    /// forgotten). A memo past [`crate::MOST_MEMO`] bytes makes the reply
-    /// nonsense to Sioul: the stand-in fails the test. Returns the reply.
+    /// forgotten). A memo weighing more than [`crate::MOST_MEMO`] escaped
+    /// ([`crate::memo_weight`]) makes the reply nonsense to Sioul, and a call
+    /// past [`crate::MOST_CALL`] bytes is not made: the stand-in fails the
+    /// test. Returns the reply.
     pub fn refresh<E: crate::Extension>(&mut self, lang: &str) -> Value {
         let mut call = json!({ "interface": crate::INTERFACE, "call": "refresh", "lang": lang, "memo": self.memo });
         if let Some(brought) = &self.brought {
             call["brought"] = json!(brought);
         }
-        let reply: Value = serde_json::from_str(&crate::run::<E>(self, call.to_string().as_bytes())).unwrap_or(Value::Null);
+        let call = call.to_string();
+        assert!(call.len() <= crate::MOST_CALL, "a call of {} bytes: Sioul would not make it", call.len());
+        let reply: Value = serde_json::from_str(&crate::run::<E>(self, call.as_bytes())).unwrap_or(Value::Null);
         match reply.get("memo") {
             Some(Value::String(memo)) if memo.is_empty() => self.memo = None,
             Some(Value::String(memo)) => {
-                assert!(memo.len() <= crate::MOST_MEMO, "a memo of {} bytes: Sioul would take nothing of this reply", memo.len());
+                assert!(crate::memo_weight(memo) <= crate::MOST_MEMO, "a memo weighing {} escaped: Sioul would take nothing of this reply", crate::memo_weight(memo));
                 self.memo = Some(memo.clone());
             }
             Some(Value::Null) | None => {}
