@@ -1256,3 +1256,81 @@ fn a_first_run_hands_what_closed_in_ninety_days_so_that_no_task_of_a_completed_i
     assert!(!host.asked.iter().any(|r| r.url.contains("is%3Aclosed")));
     assert!(!ids(&again, "assigned").contains(&"7000012".to_string()));
 }
+
+// ---------------------------------------------------------------- let go only on evidence
+
+#[test]
+fn an_item_is_let_go_only_on_evidence() {
+    // Asked by number, GitHub refuses (403: an organisation's policy): held, the set not whole.
+    let hub = usual();
+    let mut host = stand_in(&hub);
+    signed_in(&mut host);
+    host.refresh::<GitHub>("en");
+    issue_mut(&mut hub.borrow_mut(), 7_000_020).review = false;
+    let shared = Rc::clone(&hub);
+    host.web = Box::new(move |request| {
+        if request.url.ends_with("/issues/20") {
+            Answer::new(403, r#"{"message":"Although you appear to have the correct authorization credentials, the organization has enabled an IP allow list."}"#)
+        } else {
+            shared.borrow_mut().answer(request)
+        }
+    });
+    let reply = host.refresh::<GitHub>("en");
+    assert_eq!((ids(&reply, "reviews").len(), set(&reply, "reviews")["whole"].as_bool()), (0, Some(false)), "held: nothing let go");
+    assert_eq!(memo(&host)["l"]["reviews"], json!([7_000_020]), "asked again next run");
+    // Unassigned two hours ago while the mentions' search fails: open, unlisted, but not every search read: held as it is.
+    let hub = usual();
+    let mut host = stand_in(&hub);
+    signed_in(&mut host);
+    host.refresh::<GitHub>("en");
+    {
+        let mut hub = hub.borrow_mut();
+        let i = issue_mut(&mut hub, 7_000_012);
+        i.assigned = false;
+        i.assignees.clear();
+        i.updated = NOW - 7_200;
+    }
+    let shared = Rc::clone(&hub);
+    host.web = Box::new(move |request| if request.url.contains("mentions") { Answer::new(502, "") } else { shared.borrow_mut().answer(request) });
+    let reply = host.refresh::<GitHub>("en");
+    let held = item(&reply, "assigned", "7000012");
+    assert_eq!((held["state"].as_str(), set(&reply, "assigned")["whole"].as_bool()), (Some("open"), Some(true)), "handed as it is now: not let go");
+    // The same with every search read in full: let go.
+    let shared = Rc::clone(&hub);
+    host.web = Box::new(move |request| shared.borrow_mut().answer(request));
+    let reply = host.refresh::<GitHub>("en");
+    assert!(!ids(&reply, "assigned").contains(&"7000012".to_string()));
+    assert_eq!(set(&reply, "assigned")["whole"], true);
+    // A 304 nobody asked for is no answer: its set is not whole.
+    let hub = usual();
+    let mut host = stand_in(&hub);
+    signed_in(&mut host);
+    let shared = Rc::clone(&hub);
+    host.web = Box::new(move |request| if request.url.contains("assignee") { Answer::new(304, "") } else { shared.borrow_mut().answer(request) });
+    let reply = host.refresh::<GitHub>("en");
+    assert_eq!((ids(&reply, "assigned").len(), set(&reply, "assigned")["whole"].as_bool()), (0, Some(false)));
+    assert!(host.log.iter().any(|l| l.contains("a search not read") && l.contains("304")), "{:?}", host.log);
+}
+
+#[test]
+fn a_redirect_to_another_host_is_never_followed() {
+    let hub = usual();
+    let mut host = stand_in(&hub);
+    signed_in(&mut host);
+    host.refresh::<GitHub>("en");
+    issue_mut(&mut hub.borrow_mut(), 7_000_013).assigned = false;
+    let shared = Rc::clone(&hub);
+    host.web = Box::new(move |request| {
+        if request.url.ends_with("/issues/13") {
+            let mut moved = Answer::new(301, "");
+            moved.headers = vec![("location".into(), "https://example.org/repos/octo--org/project/issues/13".into())];
+            moved
+        } else {
+            shared.borrow_mut().answer(request)
+        }
+    });
+    host.asked.clear();
+    let reply = host.refresh::<GitHub>("en");
+    assert!(host.asked.iter().all(|r| r.url.starts_with("https://api.github.com/")), "{:?}", host.asked.iter().map(|r| &r.url).collect::<Vec<_>>());
+    assert_eq!(set(&reply, "assigned")["whole"], false, "held: not let go on a redirect it would not follow");
+}

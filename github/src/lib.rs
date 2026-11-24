@@ -30,9 +30,13 @@
 //!    each one still unknown asked for by its number (twenty a run at most,
 //!    the rest at the next): closed, it is handed closed (done or dropped);
 //!    still open but changed less than an hour ago, it is handed as it is
-//!    (the search may lag); otherwise, or no longer shown (404, 410, 403),
-//!    it is left out, and Sioul lets its task go. A transferred issue (301)
-//!    is followed once, and handed with its old addresses to bind by.
+//!    (the search may lag). It is left out, and Sioul lets its task go, only
+//!    on evidence: GitHub no longer shows it (404, 410), or it is open and
+//!    in none of the searches while every search asked answered in full.
+//!    Anything else holds it: a refusal (403: an organisation's policy may
+//!    refuse a token for a while), a search of another set not read, a
+//!    failure, the run's bounds. A transferred issue (301) is followed once,
+//!    to GitHub's API only, and handed with its old addresses to bind by.
 //!    A first run (no memo: the move from Sioul's own connector, a new
 //!    device, a memo lost or of another form) cannot know what left: it
 //!    searches what closed in the last ninety days (involving you, and pull
@@ -291,8 +295,8 @@ enum Fate {
     Moved(String, Vec<String>),
 }
 
-/// An item asked for by its number (one redirect followed).
-fn check(client: &mut Client, kept: &Where, listed: &BTreeSet<String>, now: i64) -> Result<Fate, Stop> {
+/// An item asked for by its number (one redirect followed); `all_read`, whether every search asked answered in full.
+fn check(client: &mut Client, kept: &Where, listed: &BTreeSet<String>, now: i64, all_read: bool) -> Result<Fate, Stop> {
     // The memo is the device's, read as any answer is: a repository's name goes into a path only once it reads as one.
     if items::repo_of(&format!("{API}/repos/{}", kept.r)).is_none() || kept.n == 0 {
         return Ok(Fate::Gone);
@@ -316,15 +320,18 @@ fn check(client: &mut Client, kept: &Where, listed: &BTreeSet<String>, now: i64)
                     Fate::Handed(item, before)
                 } else if listed.contains(&item.id) {
                     Fate::Moved(item.id, before)
-                } else if items::seconds(&item.updated).is_some_and(|at| now - at < SETTLED) {
-                    Fate::Handed(item, before)
-                } else {
+                } else if all_read && items::seconds(&item.updated).is_some_and(|at| now - at >= SETTLED) {
+                    // Open, in none of the searches, every one of them read in full, and settled for an hour.
                     Fate::Gone
+                } else {
+                    // Changed a moment ago (the search may lag), or a search not read: held, as it is now.
+                    Fate::Handed(item, before)
                 }
             }
         },
-        // No longer shown to this token: deleted, transferred out of its reach, or out of the token's repositories.
-        Got::Missing | Got::Failed(403, _) => Fate::Gone,
+        // No longer shown to this token: deleted, or transferred out of its reach.
+        Got::Missing => Fate::Gone,
+        // A refusal (an organisation's policy, for a while), a failure: held.
         _ => Fate::AsKept,
     })
 }
@@ -425,7 +432,7 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
             continue;
         }
         counts.checked += 1;
-        fates.insert(id.clone(), check(client, kept, &listed, now)?);
+        fates.insert(id.clone(), check(client, kept, &listed, now, asked > 0 && complete.len() == asked)?);
     }
 
     // 2c. A first run: what closed in the last ninety days, closed, in every set brought, with why it was yours.
