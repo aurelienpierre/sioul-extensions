@@ -1,5 +1,8 @@
 # Sioul's extensions
 
+[![Tests and coverage](https://github.com/aurelienpierre/sioul-extensions/actions/workflows/coverage.yml/badge.svg?branch=main)](https://github.com/aurelienpierre/sioul-extensions/actions/workflows/coverage.yml)
+[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=aurelienpierre_sioul-extensions&metric=coverage)](https://sonarcloud.io/summary/new_code?id=aurelienpierre_sioul-extensions)
+
 > **Unofficial.** The extensions here are not made, endorsed or supported by the vendors of the services they talk to, nor by any school or school platform. They talk to those services as their community clients do, and may stop working whenever a service changes.
 
 Why this is lawful — the right to study and interoperate with software you use, which terms of use cannot waive — is set out under European Union and French law in [`LEGAL.md`](LEGAL.md).
