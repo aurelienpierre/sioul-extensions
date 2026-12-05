@@ -469,9 +469,10 @@ fn a_refresh_merges_both_sources_into_one_busy_agenda() {
     assert_eq!(agenda["period"], json!({ "from": "2026-11-22T10:00:00Z", "until": "2027-03-22T10:00:00Z" }), "both answered: from now to the window's end, never the past");
     let calendar = unfolded(agenda);
     assert!(calendar.contains("X-WR-CALNAME:Institut Exemple\r\n"));
-    // 5 one-off bookings of the feed in the window, 12 + 20 occurrences of its two series, 3 from Firestore alone.
+    // 5 one-off bookings of the feed in the window, 12 + 20 occurrences of its two series, 3 from
+    // Firestore alone, and the 17 + 8 dates to come of the two series cancelled as a whole.
     let uids: Vec<String> = vevents(&calendar).into_iter().map(|(uid, _)| uid).collect();
-    assert_eq!(uids.len(), 40, "{uids:?}");
+    assert_eq!(uids.len(), 65, "{uids:?}");
     let mut unique = uids.clone();
     unique.sort();
     unique.dedup();
@@ -586,23 +587,28 @@ fn series_expand_over_the_window_in_wall_clock_time() {
 }
 
 #[test]
-fn a_series_cancelled_as_a_whole_hands_back_no_occurrence() {
+fn a_series_cancelled_as_a_whole_hands_back_its_dates_to_come_cancelled() {
     let count = |calendar: &str, key: &str| vevents(calendar).into_iter().filter(|(uid, _)| uid.starts_with(&format!("{key}-"))).count();
     let mut host = stand_in(Scenario::default());
     signed_in(&mut host);
     let calendar = unfolded(&refresh(&mut host, "en")["agendas"][0]);
-    for key in [v(14), v(15)] {
-        assert!(!calendar.contains(&format!("UID:{key}")), "{key}: no cancelled occurrence per date");
-    }
-    assert!(host.log.iter().any(|l| l.contains("2 series cancelled as a whole left out")), "{:?}", host.log);
+    // Every Thursday from the refresh (Sunday 22 November) to the window's end: kept, said
+    // cancelled, never taken out; none before the refresh, which may have taken place.
+    let massage: Vec<(String, String)> = vevents(&calendar).into_iter().filter(|(uid, _)| uid.starts_with(&format!("{}-", v(14)))).collect();
+    assert_eq!(massage.len(), 17, "{calendar}");
+    assert!(massage.iter().all(|(_, event)| has(event, "STATUS:CANCELLED")), "{massage:?}");
+    assert_eq!(massage.iter().map(|(uid, _)| uid.as_str()).min(), Some(format!("{}-20261126", v(14)).as_str()));
+    assert!(!calendar.contains(&format!("UID:{}-20261119", v(14))), "a date before the refresh is not said cancelled");
+    assert_eq!(count(&calendar, &v(15)), 8, "every other Wednesday from 2 December");
+    assert!(host.log.iter().any(|l| l.contains("2 series cancelled as a whole, their dates to come said cancelled")), "{:?}", host.log);
     // The series beside them still expand; a cancelled one-off booking is still said cancelled.
     assert_eq!((count(&calendar, &v(7)), count(&calendar, &v(8))), (12, 20));
     assert!(has(&vevent(&calendar, &v(5)), "STATUS:CANCELLED"));
-    // The feed alone leaves them out too.
+    // The feed alone hands them back the same.
     let mut host = stand_in(Scenario::default());
     host.secret = Some(json!({ "b": BUSINESS, "l": link() }).to_string());
     let calendar = unfolded(&refresh(&mut host, "en")["agendas"][0]);
-    assert_eq!((count(&calendar, &v(14)), count(&calendar, &v(15))), (0, 0));
+    assert_eq!((count(&calendar, &v(14)), count(&calendar, &v(15))), (17, 8));
     // Not cancelled, the same series comes: every Thursday from 8 October to the window's end.
     let feed = recorded("feed.ics").replacen("RRULE:FREQ=DAILY;INTERVAL=7\r\nSTATUS:CANCELLED\r\n", "RRULE:FREQ=DAILY;INTERVAL=7\r\n", 1);
     let mut host = stand_in(Scenario { feed: (200, feed), ..Scenario::default() });
@@ -610,7 +616,7 @@ fn a_series_cancelled_as_a_whole_hands_back_no_occurrence() {
     let calendar = unfolded(&refresh(&mut host, "en")["agendas"][0]);
     assert_eq!(count(&calendar, &v(14)), 24, "{calendar}");
     assert!(has(&vevent(&calendar, &format!("{}-20261008", v(14))), "STATUS:CONFIRMED"));
-    assert_eq!(count(&calendar, &v(15)), 0);
+    assert_eq!(count(&calendar, &v(15)), 8, "the other series still cancelled");
 }
 
 #[test]
@@ -692,8 +698,8 @@ fn without_a_firebase_session_the_feed_comes_alone_and_asks_to_sign_in() {
     assert_eq!(agenda.get("period"), None, "no period: nothing removed");
     assert_eq!(agenda["name"], "Institut Exemple");
     let calendar = unfolded(agenda);
-    // The feed's 5 one-off bookings in the window and 32 occurrences; no client names.
-    assert_eq!(vevents(&calendar).len(), 37, "{calendar}");
+    // The feed's 5 one-off bookings in the window and 32 occurrences, 25 cancelled ones to come; no client names.
+    assert_eq!(vevents(&calendar).len(), 62, "{calendar}");
     assert!(!calendar.contains(MARIE) && !calendar.contains("+33123456789"), "no client without Firestore");
     assert!(has(&vevent(&calendar, &v(1)), "SUMMARY:Coupe"));
     assert!(has(&vevent(&calendar, &v(2)), "SUMMARY:Couleur\\, Coupe\\, Brushing"));
@@ -705,7 +711,7 @@ fn without_a_firebase_session_the_feed_comes_alone_and_asks_to_sign_in() {
     let reply = refresh(&mut host, "en");
     assert_eq!(reply["problem"]["kind"], "sign-in");
     assert_eq!(reply["agendas"][0].get("period"), None);
-    assert_eq!(vevents(&unfolded(&reply["agendas"][0])).len(), 37);
+    assert_eq!(vevents(&unfolded(&reply["agendas"][0])).len(), 62);
     assert_eq!(host.secret, before, "the sign-in kept is left for the person to renew");
     // Firestore refusing the business is said too.
     let mut host = stand_in(Scenario { firestore_status: Some(403), ..Scenario::default() });
@@ -719,7 +725,7 @@ fn without_a_firebase_session_the_feed_comes_alone_and_asks_to_sign_in() {
     let reply = refresh(&mut host, "en");
     assert_eq!(reply["problem"], Value::Null);
     assert_eq!(reply["agendas"][0].get("period"), None);
-    assert_eq!(vevents(&unfolded(&reply["agendas"][0])).len(), 37);
+    assert_eq!(vevents(&unfolded(&reply["agendas"][0])).len(), 62);
 }
 
 #[test]
@@ -1223,7 +1229,7 @@ fn the_whole_past_comes_paged_once_then_the_window_alone_for_a_week() {
     assert_eq!(agenda["period"], json!({ "from": "2026-11-22T10:00:00Z", "until": "2027-03-22T10:00:00Z" }), "the period begins now: the past is never in it");
     let calendar = unfolded(agenda);
     let events = vevents(&calendar);
-    assert_eq!(events.len(), 40 + 900, "the window's 40 and every appointment of the two years");
+    assert_eq!(events.len(), 65 + 900, "the window's 65 and every appointment of the two years");
     for i in [0, 1, 450, 899] {
         let event = vevent(&calendar, &v(1000 + i));
         assert!(has(&event, &format!("SUMMARY:Cliente Passée {}", 5000 + i % 97)), "{event}");

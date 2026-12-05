@@ -241,6 +241,10 @@ fn a_lesson_is_an_event_and_a_cancelled_one_cancelled() {
     }
     let history = event("L-A2");
     assert!(history.contains("STATUS:CANCELLED\r\n") && history.contains("SUMMARY:Histoire-géographie\r\n"), "{history}");
+    // Kept, said cancelled: the agenda never asks Sioul to take its cancelled events out
+    // (`cancelled` absent reads "keep", docs/extensions.md), and the event stays free.
+    assert!(history.contains("TRANSP:TRANSPARENT\r\n"), "{history}");
+    assert_eq!(reply["agendas"][0].get("cancelled"), None);
     // No category of its own: Sioul adds the extension's name, and its other marks.
     assert!(!alex.contains("CATEGORIES"), "{alex}");
     assert!(event("L-A4").contains("DESCRIPTION:M. Jean Exemple\r\n") && !event("L-A4").contains("LOCATION:"));

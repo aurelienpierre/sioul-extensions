@@ -13,8 +13,13 @@
 //!   appointment ids or its `UID`, and those of the same `sq`.
 //! - **The fresher record by `uat`** gives the times and the cancelled state;
 //!   a tie, or a time unknown on either side, goes to the feed.
-//! - **A series cancelled as a whole** hands back no occurrence (a cancelled
-//!   one-off booking is handed back cancelled).
+//! - **A series cancelled as a whole** hands back its occurrences from the
+//!   refresh on, each cancelled, as a cancelled one-off booking is: Sioul
+//!   keeps them in the calendar, said cancelled and free, rather than taking
+//!   them out. Its occurrences before the refresh are not handed back, so
+//!   that a series cancelled after some of its dates took place never says
+//!   those dates were cancelled (Sioul never removes an appointment of the
+//!   past).
 //! - **Maps from everything read**: a client id to the client's name and
 //!   phone (the documents' `cu`), a service id to its name (the feed's), so
 //!   that a booking only one source holds is named too.
@@ -244,7 +249,7 @@ impl FeedBooking<'_> {
 /// window's so that a long past never takes a series' bound from the
 /// window, [`SERIES_PAST_MOST`] at most together; `calendar` the feed's own
 /// calendar id (the link's), for a feed event that names none.
-pub fn merge(feed: Option<&Feed>, appointments: &[Appointment], window: (i64, i64), past: Option<(i64, i64)>, calendar: Option<&str>, french: bool) -> Merged {
+pub fn merge(feed: Option<&Feed>, appointments: &[Appointment], window: (i64, i64), past: Option<(i64, i64)>, now: i64, calendar: Option<&str>, french: bool) -> Merged {
     let mut merged = Merged::default();
     let calname = feed.and_then(|f| f.name.as_deref());
     let events: &[FeedEvent] = feed.map(|f| f.events.as_slice()).unwrap_or(&[]);
@@ -341,17 +346,16 @@ pub fn merge(feed: Option<&Feed>, appointments: &[Appointment], window: (i64, i6
         let fb = FeedBooking { events: vec![event] };
         // The documents of a series are its own, whatever becomes of it.
         let joined = join(event.appointment_ids.iter().map(String::as_str).chain([event.uid.as_str()]), &event.key, &by_id, &by_key, &mut used, appointments);
-        // A series cancelled as a whole hands back no occurrence: none of its dates holds a
-        // booking any more (a cancelled one-off booking, by contrast, is said cancelled).
+        // A series cancelled as a whole: its occurrences from now on, each said cancelled, as a
+        // cancelled one-off booking is; none before now, which may have taken place.
         if event.cancelled {
             cancelled_series += 1;
-            continue;
         }
         let considered = considered(&joined);
-        let (occurrences, expansion) = feed::expand(event, from, until);
+        let (occurrences, expansion) = feed::expand(event, if event.cancelled { from.max(now) } else { from }, until);
         let mut notes = vec![expansion];
         // The whole past read: the series' occurrences before the window too, each range its own bound.
-        let (before, note) = past.map(|(first, end)| feed::expand(event, first, end - 1)).unwrap_or((Vec::new(), Expansion::Whole));
+        let (before, note) = past.filter(|_| !event.cancelled).map(|(first, end)| feed::expand(event, first, end - 1)).unwrap_or((Vec::new(), Expansion::Whole));
         notes.push(note);
         if notes.contains(&Expansion::Cut) {
             merged.log.push(format!("a series was cut at {} occurrences", feed::MAX_OCCURRENCES));
@@ -409,7 +413,7 @@ pub fn merge(feed: Option<&Feed>, appointments: &[Appointment], window: (i64, i6
         series.len() - cancelled_series
     ));
     if cancelled_series > 0 {
-        merged.log.push(format!("{cancelled_series} series cancelled as a whole left out"));
+        merged.log.push(format!("{cancelled_series} series cancelled as a whole, their dates to come said cancelled"));
     }
 
     // One event per UID in each calendar, in order.
