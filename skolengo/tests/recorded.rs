@@ -11,7 +11,7 @@
 use serde_json::{Value, json};
 use sioul_extension::standin::StandIn;
 use sioul_extension::{Answer, Request, SignIn, run};
-use crate::{CLIENT_SECRET, RETURN, Skolengo};
+use crate::{CLIENT_SECRET, MOST_ASKS, RETURN, Skolengo, account_hash, holidays};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -41,12 +41,24 @@ struct Platform {
     refuse_first: usize,
     /// A day whose ranges answer 500 for Alex.
     bad_day: Option<&'static str>,
+    /// The gateway answers 429 (`Retry-After: 120`) from this request of `/agendas` on.
+    wait_from: Option<usize>,
+    /// What the Ministry's open data answers.
+    ministry: u16,
 }
 
 impl Default for Platform {
     fn default() -> Self {
-        Self { renewal: (200, "token-renewed.json"), refuse_first: 0, bad_day: Some("2026-11-20") }
+        Self { renewal: (200, "token-renewed.json"), refuse_first: 0, bad_day: Some("2026-11-20"), wait_from: None, ministry: 200 }
     }
+}
+
+/// The user of the sign-in kept, as `signed_in` keeps it.
+const USER: &str = "ESKO-U-00000000-0000-4000-8000-0000000000aa";
+
+/// A memo whose far weeks were read `ago` seconds before `NOW`.
+fn memo_read(ago: i64) -> String {
+    json!({ "v": 1, "account": account_hash(USER), "whole": NOW - ago, "wait": 0 }).to_string()
 }
 
 fn param(url: &str, name: &str) -> String {
@@ -63,8 +75,19 @@ fn days(file: &str, from: &str, until: &str) -> String {
 
 fn web(platform: Platform) -> impl FnMut(&Request) -> Answer {
     let refused = Rc::new(RefCell::new(platform.refuse_first));
+    let agendas = Rc::new(RefCell::new(0usize));
     move |request: &Request| {
         let url = request.url.as_str();
+        if let Some(query) = url.strip_prefix(&format!("{}?", holidays::RECORDS)) {
+            let filter = param(url, "where");
+            assert!(!query.contains("key") && request.headers.iter().all(|(n, _)| !n.eq_ignore_ascii_case("Authorization")), "a public request, keyless");
+            for (location, file) in [("Toulouse", "calendrier-toulouse-2026-2027.json"), ("Bordeaux", "calendrier-bordeaux-2026-2027.json")] {
+                if filter == format!("location=\"{location}\" and annee_scolaire=\"2026-2027\"") {
+                    return Answer::new(platform.ministry, if platform.ministry == 200 { recorded(file) } else { String::new() });
+                }
+            }
+            panic!("not recorded: {filter}");
+        }
         let header = |name: &str| request.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()).unwrap_or_default();
         if url == "https://sso.example.org/oidc/.well-known" {
             return Answer::new(200, recorded("discovery.json"));
@@ -95,7 +118,11 @@ fn web(platform: Platform) -> impl FnMut(&Request) -> Answer {
         if api.starts_with("/agendas?") {
             assert!(!url.contains("page%5B"), "no page parameter (HA api.py:1147-1157)");
             let (pupil, from, until) = (param(url, "filter[student.id]"), param(url, "filter[date][GE]"), param(url, "filter[date][LE]"));
-            assert!(from <= until && until.as_str() <= "2026-12-16" && from.as_str() >= "2026-11-11", "{from}..{until}");
+            assert!(from <= until && until.as_str() <= "2027-07-10" && from.as_str() >= "2026-09-01", "{from}..{until}");
+            *agendas.borrow_mut() += 1;
+            if platform.wait_from.is_some_and(|n| *agendas.borrow() >= n) {
+                return Answer { status: 429, headers: vec![("retry-after".into(), "120".into())], body: String::new() };
+            }
             if pupil == ALEX {
                 if platform.bad_day.is_some_and(|bad| from.as_str() <= bad && bad <= until.as_str()) {
                     return Answer::new(500, "{\"errors\":[{\"status\":\"500\"}]}");
@@ -129,7 +156,7 @@ fn signed_in(host: &mut StandIn, expires: i64) {
             "platform": "example",
             "token_endpoint": "https://sso.example.org/oidc/token",
             "refresh": "RT-kept-000000000000000",
-            "sub": "ESKO-U-00000000-0000-4000-8000-0000000000aa",
+            "sub": USER,
             "access": "AT-kept-000000000000000",
             "expires": expires
         })
@@ -183,10 +210,10 @@ fn the_sign_in_s_steps() {
 fn a_refresh_brings_one_agenda_per_child() {
     let mut host = stand_in(Platform::default());
     signed_in(&mut host, NOW + 3_600);
-    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en" }));
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo_read(3_600) }));
     assert_eq!(reply["problem"], Value::Null, "{:?}", host.log);
     let agendas = reply["agendas"].as_array().unwrap();
-    assert_eq!(agendas.len(), 2);
+    assert_eq!(agendas.len(), 4, "two timetables, then each school's holidays");
     assert_eq!((agendas[0]["id"].as_str(), agendas[0]["name"].as_str()), (Some("esko-p-00000000-0000-4000-8000-000000000001"), Some("Timetable: Alex")));
     assert_eq!((agendas[1]["id"].as_str(), agendas[1]["name"].as_str()), (Some("esko-p-00000000-0000-4000-8000-000000000002"), Some("Timetable: Sam")));
     let sam = agendas[1]["calendar"].as_str().unwrap();
@@ -197,7 +224,7 @@ fn a_refresh_brings_one_agenda_per_child() {
     // Nothing renewed: the access token kept was still good.
     assert!(!host.asked.iter().any(|r| r.url.ends_with("/oidc/token")));
     // In French, the names too.
-    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "fr" }));
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "fr", "memo": memo_read(3_600) }));
     assert_eq!(reply["agendas"][1]["name"], "Emploi du temps\u{202f}: Sam");
 }
 
@@ -226,7 +253,7 @@ fn a_lesson_is_an_event_and_a_cancelled_one_cancelled() {
 fn a_day_answering_500_keeps_what_it_had() {
     let mut host = stand_in(Platform::default());
     signed_in(&mut host, NOW + 3_600);
-    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en" }));
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo_read(3_600) }));
     assert_eq!(reply["problem"], Value::Null);
     let alex = &reply["agendas"][0];
     // 20 November alone, in Paris's day: what Sioul had there stays.
@@ -245,8 +272,8 @@ fn a_day_answering_500_keeps_what_it_had() {
         let mut inner = web(Platform::default());
         move |request: &Request| if request.url.contains("ESKO-P-00000000-0000-4000-8000-000000000001") { Answer::new(500, "") } else { inner(request) }
     });
-    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en" }));
-    assert_eq!(reply["agendas"].as_array().unwrap().len(), 1);
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo_read(3_600) }));
+    assert_eq!(reply["agendas"].as_array().unwrap().iter().filter(|a| a["name"].as_str().unwrap().starts_with("Timetable")).count(), 1);
     assert_eq!(reply["agendas"][0]["name"], "Timetable: Sam");
     assert_eq!(reply["problem"]["kind"], "unreachable");
     assert!(host.asked.len() < 40, "the halvings are capped: {}", host.asked.len());
@@ -259,7 +286,7 @@ fn a_renewal_keeps_the_new_tokens() {
     signed_in(&mut host, NOW - 10);
     let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en" }));
     assert_eq!(reply["problem"], Value::Null, "{:?}", host.log);
-    assert_eq!(reply["agendas"].as_array().unwrap().len(), 2);
+    assert_eq!(reply["agendas"].as_array().unwrap().iter().filter(|a| a["id"].as_str().unwrap().starts_with("esko-")).count(), 2);
     let renewal = host.asked.iter().find(|r| r.url.ends_with("/oidc/token")).unwrap();
     assert!(renewal.body.as_deref().unwrap().contains("refresh_token=RT-kept-000000000000000"));
     let kept: Value = serde_json::from_str(host.secret.as_deref().unwrap()).unwrap();
@@ -327,4 +354,187 @@ fn every_request_goes_to_a_host_the_manifest_names() {
     for platform in crate::platforms::PLATFORMS {
         assert!(hosts.contains(&sioul_extension::url::https_host(platform.discovery).unwrap()), "{}", platform.code);
     }
+}
+
+/// The `/agendas` ranges asked for one pupil, in order.
+fn ranges_of(host: &StandIn, pupil: &str) -> Vec<(String, String)> {
+    host.asked.iter().filter(|r| r.url.contains("/agendas?") && param(&r.url, "filter[student.id]") == pupil).map(|r| (param(&r.url, "filter[date][GE]"), param(&r.url, "filter[date][LE]"))).collect()
+}
+
+#[test]
+fn the_whole_year_once_a_day_the_near_weeks_at_each_refresh() {
+    let mut host = stand_in(Platform { bad_day: None, ..Platform::default() });
+    signed_in(&mut host, NOW + 86_400);
+    // No memo (a first run, or a Sioul that keeps none): the whole year.
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en" }));
+    assert_eq!(reply["problem"], Value::Null, "{:?}", host.log);
+    let alex = ranges_of(&host, ALEX);
+    // The near weeks first (a week back, four ahead), then 1 September to the day before Toulouse's
+    // summer holidays (the departure, Saturday 3 July 2027, is still a class day).
+    assert_eq!(alex[0], ("2026-11-11".into(), "2026-11-25".into()));
+    assert_eq!(alex.iter().map(|r| r.0.as_str()).min(), Some("2026-09-01"));
+    assert_eq!(alex.iter().map(|r| r.1.as_str()).max(), Some("2027-07-03"));
+    // Every day once: fifteen days a request, none asked twice.
+    let days: usize = alex.iter().map(|(a, b)| (b.parse::<jiff::civil::Date>().unwrap() - a.parse::<jiff::civil::Date>().unwrap()).get_days() as usize + 1).sum();
+    assert_eq!(days, 306, "1 September 2026 to 3 July 2027");
+    assert_eq!(alex.len(), 22, "3 near, 19 far: {alex:?}");
+    // Sam's school is in Bordeaux: the same summer, its own académie asked.
+    assert_eq!(ranges_of(&host, SAM).iter().map(|r| r.1.as_str()).max(), Some("2027-07-03"));
+    let period = &reply["agendas"][0]["period"];
+    assert_eq!(period, &json!({ "from": "2026-08-31T22:00:00Z", "until": "2027-07-03T22:00:00Z" }));
+    assert_eq!(reply["agendas"][0]["unread"], json!([]));
+    // The requests of a whole year: the account, two académies' holidays, 22 ranges a pupil.
+    assert_eq!(host.asked.len(), 1 + 2 + 44);
+    let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
+    assert_eq!((memo["whole"].as_i64(), memo["account"].as_str()), (Some(NOW), Some(account_hash(USER).as_str())));
+    assert!(!reply["memo"].as_str().unwrap().contains(USER), "the memo names no account");
+    // The next refresh, three hours later, with that memo: the near weeks alone, the holidays kept.
+    let memo = reply["memo"].as_str().unwrap().to_string();
+    host.asked.clear();
+    host.now = NOW + 3 * 3_600;
+    let again = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo }));
+    assert_eq!(again["problem"], Value::Null, "{:?}", host.log);
+    assert_eq!(host.asked.len(), 1 + 3 + 3, "the account and three ranges a pupil: {:?}", host.asked.iter().map(|r| &r.url).collect::<Vec<_>>());
+    assert!(!host.asked.iter().any(|r| r.url.starts_with(holidays::RECORDS)));
+    assert_eq!(again["agendas"][0]["period"], json!({ "from": "2026-11-10T23:00:00Z", "until": "2026-12-16T23:00:00Z" }), "only the near weeks: the far ones keep what they had");
+    assert_eq!(again["agendas"][2]["calendar"], reply["agendas"][2]["calendar"], "the holidays from the memo, the same bytes");
+    // A day later: the whole year again.
+    let memo = again["memo"].as_str().unwrap().to_string();
+    host.asked.clear();
+    host.now = NOW + 22 * 3_600;
+    call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo }));
+    assert_eq!(ranges_of(&host, ALEX).len(), 22);
+    // Another account's memo is no memo.
+    let foreign = json!({ "v": 1, "account": account_hash("ESKO-U-other"), "whole": NOW, "wait": NOW + 9_999 }).to_string();
+    host.asked.clear();
+    host.now = NOW;
+    call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": foreign }));
+    assert_eq!(ranges_of(&host, ALEX).len(), 22, "read whole, its wait not taken");
+}
+
+#[test]
+fn each_school_s_holidays_come_as_free_whole_days() {
+    let mut host = stand_in(Platform::default());
+    signed_in(&mut host, NOW + 3_600);
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "fr", "memo": memo_read(3_600) }));
+    let by_id = |reply: &Value, id: &str| reply["agendas"].as_array().unwrap().iter().find(|a| a["id"] == id).cloned().unwrap_or_else(|| panic!("{id} in {reply}"));
+    let toulouse = &by_id(&reply, "holidays-toulouse");
+    assert_eq!((toulouse["name"].as_str(), toulouse["busy"].as_bool()), (Some("Vacances scolaires\u{202f}: Toulouse"), Some(false)));
+    assert_eq!(by_id(&reply, "holidays-bordeaux")["name"], "Vacances scolaires\u{202f}: Bordeaux");
+    let calendar = toulouse["calendar"].as_str().unwrap().replace("\r\n ", "");
+    assert_eq!(calendar.matches("BEGIN:VEVENT").count(), 6, "the teachers' summer left out: {calendar}");
+    let christmas = calendar.split("BEGIN:VEVENT\r\n").find(|e| e.contains("SUMMARY:Vacances de Noël")).unwrap();
+    // Departure Saturday 19 December after class, classes resume Monday 4 January.
+    for line in ["DTSTART;VALUE=DATE:20261220", "DTEND;VALUE=DATE:20270104", "STATUS:CONFIRMED", "TRANSP:TRANSPARENT", "CATEGORIES:Vacances scolaires"] {
+        assert!(christmas.contains(&format!("{line}\r\n")), "{line} in {christmas}");
+    }
+    let bridge = calendar.split("BEGIN:VEVENT\r\n").find(|e| e.contains("SUMMARY:Pont de l'Ascension")).unwrap();
+    assert!(bridge.contains("DTSTART;VALUE=DATE:20270507\r\n") && bridge.contains("DTEND;VALUE=DATE:20270508\r\n"), "{bridge}");
+    // The holidays read, all of them: what Sioul held there and no longer finds goes.
+    assert_eq!(toulouse["period"], json!({ "from": "2026-10-17T22:00:00Z", "until": "2027-09-01T22:00:00Z" }));
+    // In English, the usual names in English.
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo_read(3_600) }));
+    let toulouse = by_id(&reply, "holidays-toulouse");
+    let calendar = toulouse["calendar"].as_str().unwrap().replace("\r\n ", "");
+    assert!(calendar.contains("SUMMARY:Christmas holidays\r\n") && calendar.contains("CATEGORIES:School holidays\r\n"), "{calendar}");
+    assert_eq!(toulouse["name"], "School holidays: Toulouse");
+}
+
+#[test]
+fn holidays_unreachable_keep_the_last_read_and_never_empty_a_calendar() {
+    let mut host = stand_in(Platform { ministry: 503, ..Platform::default() });
+    signed_in(&mut host, NOW + 3_600);
+    // Never read on this device: no agenda of holidays at all, the timetables as usual, no problem.
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo_read(3_600) }));
+    assert_eq!(reply["problem"], Value::Null, "{:?}", host.log);
+    assert_eq!(reply["agendas"].as_array().unwrap().len(), 2);
+    assert!(host.log.iter().any(|l| l.contains("holidays of Toulouse, 2026-2027: answered 503")), "{:?}", host.log);
+    // Read a month and more ago: asked again, and the last read handed back when it fails.
+    let mut host = stand_in(Platform::default());
+    signed_in(&mut host, NOW + 3_600);
+    let first = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo_read(3_600) }));
+    let memo = first["memo"].as_str().unwrap().to_string();
+    let mut host = stand_in(Platform { ministry: 500, ..Platform::default() });
+    signed_in(&mut host, NOW + 3_600);
+    host.now = NOW + 31 * 86_400;
+    let later = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo }));
+    assert_eq!(host.asked.iter().filter(|r| r.url.starts_with(holidays::RECORDS)).count(), 2);
+    assert_eq!(later["agendas"][2]["calendar"], first["agendas"][2]["calendar"]);
+}
+
+#[test]
+fn a_server_asking_to_wait_is_left_alone() {
+    let mut host = stand_in(Platform { bad_day: None, wait_from: Some(5), ..Platform::default() });
+    signed_in(&mut host, NOW + 3_600);
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en" }));
+    // The fifth range answered 429: nothing more asked of the gateway, the rest unread, said.
+    assert_eq!(host.asked.iter().filter(|r| r.url.contains("/agendas?")).count(), 5);
+    assert_eq!(reply["problem"]["kind"], "unreachable");
+    let alex = &reply["agendas"][0];
+    assert_eq!(alex["period"], json!({ "from": "2026-08-31T22:00:00Z", "until": "2027-07-03T22:00:00Z" }));
+    assert!(alex["unread"].as_array().unwrap().len() >= 10, "the far days not asked keep what they had: {}", alex["unread"]);
+    let sam = reply["agendas"][1]["unread"].as_array().unwrap();
+    assert!(sam.len() >= 9, "Sam's far days, in periods of 31 days at most: {sam:?}");
+    // Its wait kept: a refresh before its end asks nothing; the whole year still due after it.
+    let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
+    assert_eq!((memo["wait"].as_i64(), memo["whole"].as_i64()), (Some(NOW + 120), Some(0)));
+    host.asked.clear();
+    host.now = NOW + 60;
+    let soon = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": reply["memo"] }));
+    assert!(host.asked.is_empty());
+    assert_eq!((soon["problem"]["kind"].as_str(), soon.get("memo")), (Some("unreachable"), None), "the memo left as it is");
+}
+
+#[test]
+fn a_call_s_requests_spent_leave_the_far_days_unread() {
+    // Five pupils at the same school: a whole year is some 105 ranges, more than a call may ask.
+    let mut host = stand_in(Platform { bad_day: None, ..Platform::default() });
+    signed_in(&mut host, NOW + 3_600);
+    let mut users: Value = serde_json::from_str(&recorded("users-info-parent.json")).unwrap();
+    let ids: Vec<String> = (3..=7).map(|n| format!("ESKO-P-00000000-0000-4000-8000-00000000000{n}")).collect();
+    users["data"]["relationships"]["students"]["data"] = Value::Array(ids.iter().map(|id| json!({ "id": id, "type": "student" })).collect());
+    for id in &ids {
+        users["included"].as_array_mut().unwrap().push(json!({ "id": id, "type": "student", "attributes": { "firstName": "Pupil" }, "relationships": { "school": { "data": { "id": "SKO-E-00000000-0000-4000-8000-00000000000a", "type": "school" } } } }));
+    }
+    let users = users.to_string();
+    let mut inner = web(Platform { bad_day: None, ..Platform::default() });
+    host.web = Box::new(move |request: &Request| {
+        if request.url.contains("/users-info/") {
+            return Answer::new(200, users.clone());
+        }
+        if request.url.contains("/agendas?") {
+            return Answer::new(200, r#"{"data": []}"#);
+        }
+        inner(request)
+    });
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en" }));
+    assert_eq!(host.asked.len(), MOST_ASKS);
+    let agendas = reply["agendas"].as_array().unwrap();
+    assert_eq!(agendas.len(), 6, "five timetables and Toulouse's holidays");
+    // Every pupil's near weeks were asked first.
+    for id in &ids {
+        assert!(ranges_of(&host, id).contains(&("2026-11-11".into(), "2026-11-25".into())), "{id}");
+    }
+    assert_eq!(agendas[0]["unread"], json!([]), "the first pupil's year whole");
+    assert!(!agendas[4]["unread"].as_array().unwrap().is_empty(), "the last pupil's far days unread");
+    let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
+    assert_eq!(memo["whole"], 0, "the year is asked again at the next refresh");
+    assert!(host.log.iter().any(|l| l.contains("requests of a call are spent")), "{:?}", host.log);
+}
+
+#[test]
+fn days_between_the_year_and_the_near_weeks_are_unread() {
+    use jiff::civil::date;
+    // Late July: the year ended on 3 July, the near weeks run from the 18th.
+    let far = crate::far_ranges((date(2026, 9, 1), date(2027, 7, 3)), (date(2027, 7, 18), date(2027, 8, 22))).unwrap();
+    assert_eq!(far, vec![(date(2026, 9, 1), date(2027, 7, 3))]);
+    let gaps = crate::gaps(date(2026, 9, 1), date(2027, 8, 22), &[(date(2026, 9, 1), date(2027, 7, 3)), (date(2027, 7, 18), date(2027, 8, 22))]).unwrap();
+    assert_eq!(gaps, vec![(date(2027, 7, 4), date(2027, 7, 17))]);
+    // The near weeks inside the year: the far ranges on both sides.
+    let far = crate::far_ranges((date(2026, 9, 1), date(2027, 7, 3)), (date(2026, 11, 11), date(2026, 12, 16))).unwrap();
+    assert_eq!(far, vec![(date(2026, 9, 1), date(2026, 11, 10)), (date(2026, 12, 17), date(2027, 7, 3))]);
+    let paris = jiff::tz::db().get("Europe/Paris").unwrap();
+    let periods = crate::unread_periods(vec![(date(2027, 1, 1), date(2027, 3, 1)), (date(2027, 1, 5), date(2027, 1, 6))], &paris).unwrap();
+    assert_eq!(periods.len(), 2, "60 days in two periods of 31 at most");
+    assert_eq!((periods[0].from.as_str(), periods[1].until.as_str()), ("2026-12-31T23:00:00Z", "2027-03-01T23:00:00Z"));
 }

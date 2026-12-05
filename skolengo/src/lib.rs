@@ -21,13 +21,38 @@
 //!   (HA `config_flow.py:288-300`).
 //! - **A pupil's agenda**, fifteen days a request (wider ranges are cut
 //!   without a word), a range answering 500 halved until the bad day is
-//!   alone, then that day skipped (HA `api.py:1147-1207`); one week back to
-//!   four ahead.
+//!   alone, then that day skipped (HA `api.py:1147-1207`). The whole school
+//!   year, as HA reads it by default (HA `coordinator.py:296-315`,
+//!   `const.py:38-60`): a week back to four ahead at each refresh, and once
+//!   a day the year from 1 September to its last class day (§ "The whole
+//!   year" below).
+//! - **The school's holidays**, from the Ministry of Education's open data
+//!   ([`holidays`]): Skolengo gives none.
 //!
-//! Each lesson becomes an event: its subject, its teachers, its room; a
-//! cancelled lesson (`canceled`, the only state field: HA
-//! `coordinator.py:676-698`) a cancelled event. One agenda per pupil.
+//! Each event of the timetable (a lesson, or whatever else the school records
+//! there) becomes an event: its subject or title, its teachers, its room; a
+//! cancelled one (`canceled`, the only state field: HA
+//! `coordinator.py:676-698`) a cancelled event, which Sioul keeps in the
+//! calendar, said cancelled and free. One agenda per pupil, and one of
+//! holidays per académie.
+//!
+//! ## The whole year
+//!
+//! - **The near weeks at each refresh** (every three hours while Sioul runs):
+//!   a week back to four ahead, three requests a pupil.
+//! - **The far weeks once a day** on each device: the school year from 1
+//!   September to the day before its summer holidays (the Ministry's, else 10
+//!   July), the near weeks aside, some twenty requests a pupil. When it was
+//!   last read is kept in Sioul's memo of this device; a Sioul that keeps no
+//!   memo (before 3 December 2026) has the whole year read at each refresh.
+//! - **Within Sioul's bounds**: 100 requests a call, of which this extension
+//!   asks [`MOST_ASKS`] at most, the near weeks of every pupil first; the days
+//!   it could not ask are said unread, and what Sioul had there stays.
+//! - **A server that asks to wait** (429 or 503) is asked nothing more in
+//!   this call; its `Retry-After` (else a quarter of an hour) is kept in the
+//!   memo, and no refresh before it asks the gateway anything.
 
+pub mod holidays;
 mod jsonapi;
 pub mod platforms;
 #[cfg(test)]
@@ -40,7 +65,7 @@ use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sioul_extension::ical::{Calendar, Event};
-use sioul_extension::{Agenda, Call, Choice, Extension, Host, Period, Problem, ProblemKind, RefreshReply, Refused, Request, SignIn, SignInReply, url};
+use sioul_extension::{Agenda, Answer, Call, Choice, Extension, Host, Period, Problem, ProblemKind, RefreshReply, Refreshed, Refused, Request, SignIn, SignInReply, url};
 use std::collections::BTreeMap;
 
 /// The extension.
@@ -62,9 +87,27 @@ const PRODUCT: &str = concat!("skolengo ", env!("CARGO_PKG_VERSION"));
 const AGENT: &str = concat!("Sioul-extension-skolengo/", env!("CARGO_PKG_VERSION"));
 /// Days a request of `/agendas` asks (HA `api.py:1147-1157`).
 const CHUNK: i64 = 15;
-/// The window: a week back, four ahead.
+/// The near weeks, read at each refresh: a week back, four ahead.
 const BEFORE: i64 = 7;
 const AHEAD: i64 = 28;
+/// The far weeks of the year are read again once this much has passed
+/// (seconds): about once a day, at the first refresh past 21 hours.
+const WHOLE_EVERY: i64 = 21 * 3600;
+/// The requests this extension makes in one call at most: Sioul allows 100,
+/// a few kept for a renewal and the holidays.
+pub const MOST_ASKS: usize = 90;
+/// The year's last class day when the Ministry names none (a school outside
+/// France, the dataset unreachable): 10 July, "early July".
+const LAST_DAY_UNSAID: (i8, i8) = (7, 10);
+/// A school's holidays are asked again after this long (seconds): kept for the
+/// year, read again each month for the Ministry's corrections.
+const HOLIDAYS_EVERY: i64 = 30 * 86_400;
+/// The wait when a server asks for one without saying how long (seconds).
+const WAIT_UNSAID: i64 = 15 * 60;
+/// The longest wait taken as a server says it (seconds).
+const WAIT_LONGEST: i64 = 24 * 3600;
+/// The memo's shape: raised with a reading of the older one if it changes.
+const MEMO_VERSION: u32 = 1;
 /// Ranges halved at most per pupil when they answer 500: two bad days found in
 /// the window, a whole outage given up after some twenty requests (HA spends
 /// forty on a whole school year, `api.py:1176`).
@@ -86,23 +129,33 @@ impl Extension for Skolengo {
         }
     }
 
-    fn refresh(host: &mut dyn Host, call: &Call) -> RefreshReply {
+    fn refreshed(host: &mut dyn Host, call: &Call) -> Refreshed {
         let kept = match host.secret() {
             Ok(Some(text)) => match serde_json::from_str::<Kept>(&text) {
                 Ok(kept) => kept,
-                Err(_) => return RefreshReply::problem(ProblemKind::SignIn, "the sign-in kept does not read"),
+                Err(_) => return Refreshed::from(RefreshReply::problem(ProblemKind::SignIn, "the sign-in kept does not read")),
             },
-            Ok(None) => return RefreshReply::problem(ProblemKind::SignIn, "no sign-in kept"),
-            Err(refused) => return RefreshReply { problem: Some(Fault::from(refused).problem()), ..RefreshReply::default() },
+            Ok(None) => return Refreshed::from(RefreshReply::problem(ProblemKind::SignIn, "no sign-in kept")),
+            Err(refused) => return Refreshed::from(RefreshReply { problem: Some(Fault::from(refused).problem()), ..RefreshReply::default() }),
         };
-        let mut session = Session { host, kept, renewed: false };
-        match session.refresh(call.french()) {
+        let now = host.now();
+        let memo = Memo::read(call.memo.as_deref(), &kept.sub);
+        // The gateway asked to wait: nothing asked before that time, the memo left as it is.
+        if memo.wait > now {
+            host.log(&format!("the gateway asked to wait {} s more; nothing asked", memo.wait - now));
+            return Refreshed::from(RefreshReply::problem(ProblemKind::Unreachable, "the gateway asked to wait"));
+        }
+        let mut session = Session { host, kept, renewed: false, asked: 0, waited: None, memo, now };
+        let reply = match session.refresh(call.french()) {
             Ok(reply) => reply,
             Err(fault) => {
                 session.host.log(&format!("refresh: {}", fault.detail()));
                 RefreshReply { problem: Some(fault.problem()), ..RefreshReply::default() }
             }
-        }
+        };
+        session.memo.wait = session.waited.unwrap_or(0);
+        session.host.log(&format!("refresh: {} request(s)", session.asked));
+        Refreshed { reply, memo: Some(session.memo.text()) }
     }
 }
 
@@ -117,6 +170,10 @@ enum Fault {
     Changed(String),
     /// A status the caller may look at (500 on a range of days).
     Status(u16, String),
+    /// The gateway asked to wait (429, 503): nothing more is asked of it in this call.
+    Wait(String),
+    /// The requests of this call are spent ([`MOST_ASKS`]).
+    Spent,
 }
 
 impl Fault {
@@ -124,13 +181,15 @@ impl Fault {
         match self {
             Self::SignIn(d) | Self::Unreachable(d) | Self::Refused(d) | Self::Changed(d) => d.clone(),
             Self::Status(status, d) => format!("{d}: {status}"),
+            Self::Wait(d) => format!("{d}: the server asked to wait"),
+            Self::Spent => format!("the {MOST_ASKS} requests of a call are spent"),
         }
     }
 
     fn problem(&self) -> Problem {
         let kind = match self {
             Self::SignIn(_) => ProblemKind::SignIn,
-            Self::Unreachable(_) => ProblemKind::Unreachable,
+            Self::Unreachable(_) | Self::Wait(_) | Self::Spent => ProblemKind::Unreachable,
             Self::Refused(_) => ProblemKind::Refused,
             Self::Changed(_) => ProblemKind::Changed,
             Self::Status(401, _) => ProblemKind::SignIn,
@@ -266,22 +325,150 @@ fn sign_in_at(host: &mut dyn Host, platform: &platforms::Platform) -> Result<Sig
 
 // ---------------------------------------------------------------- a session
 
-/// A signed-in session: the kept sign-in, renewed at most once a call.
+/// A signed-in session: the kept sign-in, renewed at most once a call; the
+/// requests made, a wait the gateway asked, and the memo of this device.
 struct Session<'h> {
     host: &'h mut dyn Host,
     kept: Kept,
     renewed: bool,
+    /// Requests made in this call ([`MOST_ASKS`] at most).
+    asked: usize,
+    /// The gateway asked to wait until then (seconds since 1970): nothing more is asked of it.
+    waited: Option<i64>,
+    memo: Memo,
+    now: i64,
 }
 
-/// A pupil: its identifier, first name, school and zone.
+/// A pupil: its identifier, first name, school, zone and académie.
 struct Pupil {
     id: String,
     first_name: String,
     school: Option<String>,
     zone: TimeZone,
+    /// The school's académie, from its postcode ([`holidays::academy`]); none outside France.
+    academy: Option<&'static str>,
+}
+
+/// What this device keeps between refreshes (Sioul's memo): when the whole
+/// year was last read, a wait the gateway asked, and each académie's
+/// holidays. Not a secret; another account's memo is read as none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Memo {
+    #[serde(default)]
+    v: u32,
+    /// A hash of the account's user: a memo left by another account is not this one's.
+    #[serde(default)]
+    account: String,
+    /// When the far weeks were last read (seconds since 1970); 0: never.
+    #[serde(default)]
+    whole: i64,
+    /// Nothing asked of the gateway before then (seconds since 1970).
+    #[serde(default)]
+    wait: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    holidays: Vec<KeptHolidays>,
+}
+
+/// One académie's holidays for one school year, as last read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct KeptHolidays {
+    academy: String,
+    year: i16,
+    read: i64,
+    /// Each holiday: its first free day, the day classes resume, its name.
+    days: Vec<(String, String, String)>,
+}
+
+impl KeptHolidays {
+    fn holidays(&self) -> Vec<holidays::Holiday> {
+        self.days.iter().filter_map(|(first, resume, name)| Some(holidays::Holiday { first: first.parse().ok()?, resume: resume.parse().ok()?, name: name.clone() })).collect()
+    }
+}
+
+impl Memo {
+    /// The memo Sioul handed back, for this account; none, another account's or one that does not read: a new one.
+    fn read(text: Option<&str>, sub: &str) -> Self {
+        let account = account_hash(sub);
+        match text.and_then(|t| serde_json::from_str::<Memo>(t).ok()) {
+            Some(memo) if memo.v == MEMO_VERSION && memo.account == account => memo,
+            _ => Memo { v: MEMO_VERSION, account, ..Memo::default() },
+        }
+    }
+
+    fn text(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
+
+/// A hash of the account's user, for the memo (FNV-1a, 64 bits): not the id itself.
+fn account_hash(sub: &str) -> String {
+    let hash = sub.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+    format!("{hash:016x}")
+}
+
+/// What one pupil's refresh read: the lessons, the ranges asked and those
+/// left unread, how many days were read, the halvings left.
+struct Reading {
+    lessons: BTreeMap<String, Value>,
+    planned: Vec<(Date, Date)>,
+    unread: Vec<(Date, Date)>,
+    read: usize,
+    halvings: u32,
+    failed: Option<Fault>,
+}
+
+impl Reading {
+    fn new() -> Self {
+        Self { lessons: BTreeMap::new(), planned: Vec::new(), unread: Vec::new(), read: 0, halvings: HALVINGS, failed: None }
+    }
+}
+
+/// The ranges of `CHUNK` days from `first` to `last`.
+fn chunks(first: Date, last: Date) -> Result<Vec<(Date, Date)>, Fault> {
+    let mut out = Vec::new();
+    let mut start = first;
+    while start <= last {
+        let end = std::cmp::min(add_days(start, CHUNK - 1)?, last);
+        out.push((start, end));
+        start = add_days(end, 1)?;
+    }
+    Ok(out)
+}
+
+/// The days of the year (`year`) outside the near weeks (`near`): before
+/// them, after them, or both.
+fn far_ranges(year: (Date, Date), near: (Date, Date)) -> Result<Vec<(Date, Date)>, Fault> {
+    let mut out = Vec::new();
+    let before_end = std::cmp::min(year.1, add_days(near.0, -1)?);
+    if year.0 <= before_end {
+        out.push((year.0, before_end));
+    }
+    let after_start = std::cmp::max(year.0, add_days(near.1, 1)?);
+    if after_start <= year.1 {
+        out.push((after_start, year.1));
+    }
+    Ok(out)
+}
+
+/// A server's `Retry-After` (seconds, or an HTTP date) as the time to wait
+/// until, bounded; none said: a quarter of an hour.
+fn wait_until(answer: &Answer, now: i64) -> i64 {
+    let said = answer.header("Retry-After").map(str::trim).and_then(|value| {
+        value.parse::<i64>().ok().map(|seconds| now + seconds).or_else(|| jiff::fmt::rfc2822::parse(value).ok().map(|at| at.timestamp().as_second()))
+    });
+    said.unwrap_or(now + WAIT_UNSAID).clamp(now + 1, now + WAIT_LONGEST)
 }
 
 impl Session<'_> {
+    /// One request, counted against the call's: past [`MOST_ASKS`], none.
+    fn ask(&mut self, request: &Request) -> Result<Answer, Fault> {
+        if self.asked >= MOST_ASKS {
+            return Err(Fault::Spent);
+        }
+        self.asked += 1;
+        Ok(self.host.web(request)?)
+    }
+
     /// The access token, renewed when it is missing or ends within a minute.
     fn access(&mut self) -> Result<String, Fault> {
         let now = self.host.now();
@@ -304,7 +491,7 @@ impl Session<'_> {
         self.renewed = true;
         self.host.hide(&[&self.kept.refresh]);
         let form = [("grant_type", "refresh_token"), ("refresh_token", self.kept.refresh.as_str()), ("client_id", CLIENT_ID), ("client_secret", CLIENT_SECRET)];
-        let answer = self.host.web(&Request::post_form(&self.kept.token_endpoint, &form).header("Accept", "application/json").header("User-Agent", AGENT))?;
+        let answer = self.ask(&Request::post_form(&self.kept.token_endpoint, &form).header("Accept", "application/json").header("User-Agent", AGENT))?;
         match answer.status {
             200 => {}
             400 | 401 => return Err(Fault::SignIn(format!("the renewal was refused: {}", answer.status))),
@@ -325,10 +512,14 @@ impl Session<'_> {
     /// A signed request to the gateway (`path` and its query), with the
     /// platform's headers (TS `index.ts:1094-1098`; HA `api.py:1071-1080`);
     /// on a 401 the token renewed once and the request asked again. Its JSON
-    /// when it answers 200; its status otherwise.
+    /// when it answers 200; its status otherwise. Once the gateway asked to
+    /// wait (429, 503), nothing more is asked of it.
     fn get(&mut self, path: &str, school: Option<&str>) -> Result<Value, Fault> {
         let mut renewed_here = false;
         loop {
+            if self.waited.is_some() {
+                return Err(Fault::Wait(short(path).to_string()));
+            }
             let access = self.access()?;
             let mut request = Request::get(format!("{API}{path}"))
                 .header("Authorization", &format!("Bearer {access}"))
@@ -339,7 +530,7 @@ impl Session<'_> {
             if let Some(school) = school {
                 request = request.header("X-Skolengo-School-Id", school);
             }
-            let answer = self.host.web(&request)?;
+            let answer = self.ask(&request)?;
             match answer.status {
                 200 => return answer.json().ok_or_else(|| Fault::Changed(format!("{} does not read", short(path)))),
                 401 if !renewed_here && !self.renewed => {
@@ -348,6 +539,12 @@ impl Session<'_> {
                 }
                 401 => return Err(Fault::SignIn(format!("{} refused the renewed sign-in", short(path)))),
                 403 if refusal_in(&answer.body).is_some() => return Err(Fault::Refused(format!("{}: {}", short(path), refusal_in(&answer.body).unwrap_or("")))),
+                429 | 503 => {
+                    let until = wait_until(&answer, self.now);
+                    self.waited = Some(until);
+                    self.host.log(&format!("{} answered {}: nothing more asked of the gateway for {} s", short(path), answer.status, until - self.now));
+                    return Err(Fault::Wait(format!("{}: {}", short(path), answer.status)));
+                }
                 status => return Err(Fault::Status(status, short(path).to_string())),
             }
         }
@@ -355,11 +552,65 @@ impl Session<'_> {
 
     fn refresh(&mut self, french: bool) -> Result<RefreshReply, Fault> {
         let pupils = self.pupils()?;
-        self.host.log(&format!("refresh: {} pupil(s)", pupils.len()));
-        let today = Timestamp::from_second(self.host.now()).map_err(|_| Fault::Changed("the time does not read".into()))?;
+        let now = Timestamp::from_second(self.now).map_err(|_| Fault::Changed("the time does not read".into()))?;
+        let whole = self.memo.whole == 0 || self.now - self.memo.whole >= WHOLE_EVERY || self.memo.whole > self.now;
+        self.host.log(&format!("refresh: {} pupil(s), {}", pupils.len(), if whole { "the whole year" } else { "the near weeks" }));
+        // Each académie's holidays for its pupils' school year, read first: they bound the year.
+        let mut by_academy: BTreeMap<&'static str, Vec<holidays::Holiday>> = BTreeMap::new();
+        for pupil in &pupils {
+            if let Some(academy) = pupil.academy {
+                if !by_academy.contains_key(academy) {
+                    let year = holidays::school_year(now.to_zoned(pupil.zone.clone()).date());
+                    let found = self.holidays(academy, year);
+                    by_academy.insert(academy, found);
+                }
+            }
+        }
+        self.memo.holidays.retain(|kept| by_academy.contains_key(kept.academy.as_str()));
+        // The near weeks of every pupil first, then the far weeks: a call's requests spent leave the far days unread.
+        let mut plans: Vec<(Vec<(Date, Date)>, Vec<(Date, Date)>)> = Vec::new();
+        for pupil in &pupils {
+            let today = now.to_zoned(pupil.zone.clone()).date();
+            let near = (add_days(today, -BEFORE)?, add_days(today, AHEAD)?);
+            let far = if whole {
+                let year = holidays::school_year(today);
+                let first = Date::new(year, 9, 1).map_err(|_| Fault::Changed("a date out of range".into()))?;
+                let unsaid = Date::new(year + 1, LAST_DAY_UNSAID.0, LAST_DAY_UNSAID.1).map_err(|_| Fault::Changed("a date out of range".into()))?;
+                let last = pupil.academy.and_then(|a| by_academy.get(a)).and_then(|h| holidays::last_class_day(h)).filter(|day| *day > first).unwrap_or(unsaid);
+                far_ranges((first, last), near)?.into_iter().map(|(a, b)| chunks(a, b)).collect::<Result<Vec<_>, _>>()?.concat()
+            } else {
+                Vec::new()
+            };
+            plans.push((chunks(near.0, near.1)?, far));
+        }
+        let mut readings: Vec<Reading> = pupils.iter().map(|_| Reading::new()).collect();
+        for pass in 0..2 {
+            for (i, pupil) in pupils.iter().enumerate() {
+                let ranges = if pass == 0 { &plans[i].0 } else { &plans[i].1 };
+                for &(start, end) in ranges {
+                    readings[i].planned.push((start, end));
+                    // A pupil whose reading stopped: the rest of its days are not asked, and keep what they had.
+                    if readings[i].failed.is_some() {
+                        readings[i].unread.push((start, end));
+                        continue;
+                    }
+                    if let Err(fault) = self.range(pupil, start, end, &mut readings[i]) {
+                        // The end of the sign-in ends everything; another fault leaves the other pupils' agendas.
+                        if matches!(fault.problem().kind, ProblemKind::SignIn) {
+                            return Err(fault);
+                        }
+                        readings[i].failed = Some(fault);
+                    }
+                }
+            }
+        }
+        let spent = self.asked >= MOST_ASKS;
+        if whole && self.waited.is_none() && !spent {
+            self.memo.whole = self.now;
+        }
         let mut reply = RefreshReply::default();
-        for pupil in pupils {
-            match self.agenda(&pupil, today, french) {
+        for (pupil, reading) in pupils.iter().zip(readings) {
+            match self.agenda(pupil, reading, french) {
                 // Two pupils whose ids differ by case or punctuation alone (E4): the second's agenda takes a hash of its own.
                 Ok(mut agenda) => {
                     if reply.agendas.iter().any(|a| a.id == agenda.id) {
@@ -369,15 +620,57 @@ impl Session<'_> {
                 }
                 Err(fault) => {
                     self.host.log(&format!("a pupil's agenda: {}", fault.detail()));
-                    // The end of the sign-in ends everything; another fault leaves the other pupils' agendas.
-                    if matches!(fault.problem().kind, ProblemKind::SignIn) {
-                        return Err(fault);
-                    }
                     reply.problem.get_or_insert(fault.problem());
                 }
             }
         }
+        if spent {
+            self.host.log(&format!("the {MOST_ASKS} requests of a call are spent: the days not asked keep what they had"));
+        }
+        if self.waited.is_some() {
+            reply.problem.get_or_insert(Problem::new(ProblemKind::Unreachable, "the gateway asked to wait: the days not asked keep what they had"));
+        }
+        for (academy, found) in &by_academy {
+            if let Some(agenda) = holiday_agenda(academy, found, french) {
+                reply.agendas.push(agenda);
+            }
+        }
         Ok(reply)
+    }
+
+    /// An académie's holidays for the school year beginning in `year`: kept
+    /// in the memo for [`HOLIDAYS_EVERY`], else asked of the Ministry's open
+    /// data; when it does not answer, the last read, else none.
+    fn holidays(&mut self, academy: &'static str, year: i16) -> Vec<holidays::Holiday> {
+        let kept = self.memo.holidays.iter().position(|k| k.academy == academy && k.year == year);
+        if let Some(at) = kept {
+            let kept = &self.memo.holidays[at];
+            if self.now - kept.read < HOLIDAYS_EVERY && kept.read <= self.now {
+                return kept.holidays();
+            }
+        }
+        let asked = self.ask(&holidays::request(academy, year, AGENT));
+        let read = match asked {
+            Ok(answer) if answer.status == 200 => holidays::read(&answer.body),
+            Ok(answer) => Err(format!("answered {}", answer.status)),
+            Err(fault) => Err(fault.detail()),
+        };
+        match read {
+            Ok(found) => {
+                self.host.log(&format!("holidays of {academy}, {}: {} read", holidays::year_label(year), found.len()));
+                let days = found.iter().map(|h| (h.first.to_string(), h.resume.to_string(), h.name.clone())).collect();
+                let fresh = KeptHolidays { academy: academy.to_string(), year, read: self.now, days };
+                match kept {
+                    Some(at) => self.memo.holidays[at] = fresh,
+                    None => self.memo.holidays.push(fresh),
+                }
+                found
+            }
+            Err(why) => {
+                self.host.log(&format!("holidays of {academy}, {}: {why}; the last read kept", holidays::year_label(year)));
+                kept.map(|at| self.memo.holidays[at].holidays()).unwrap_or_default()
+            }
+        }
     }
 
     /// The account's pupils: a parent's children, else the account's own pupil.
@@ -401,28 +694,25 @@ impl Session<'_> {
                 let school = if p["school"].is_object() { &p["school"] } else { &user["school"] };
                 let zone = school["timeZone"].as_str().and_then(|z| jiff::tz::db().get(z).ok()).or_else(|| jiff::tz::db().get(ZONE).ok()).unwrap_or(TimeZone::UTC);
                 let first_name = p["firstName"].as_str().or_else(|| p["lastName"].as_str()).unwrap_or("").trim().to_string();
-                Some(Pupil { id, first_name, school: school["id"].as_str().map(str::to_string), zone })
+                let academy = school["zipCode"].as_str().and_then(|zip| holidays::academy(zip, school["country"].as_str()));
+                Some(Pupil { id, first_name, school: school["id"].as_str().map(str::to_string), zone, academy })
             })
             .collect())
     }
 
-    /// A pupil's agenda, the window asked fifteen days at a time; the days
-    /// the server failed on said unread. None read at all: a fault.
-    fn agenda(&mut self, pupil: &Pupil, now: Timestamp, french: bool) -> Result<Agenda, Fault> {
-        let today = now.to_zoned(pupil.zone.clone()).date();
-        let (first, last) = (add_days(today, -BEFORE)?, add_days(today, AHEAD)?);
-        let mut lessons: BTreeMap<String, Value> = BTreeMap::new();
-        let (mut unread, mut read, mut halvings) = (Vec::new(), 0usize, HALVINGS);
-        let mut start = first;
-        while start <= last {
-            let end = std::cmp::min(add_days(start, CHUNK - 1)?, last);
-            self.range(pupil, start, end, &mut halvings, &mut unread, &mut read, &mut lessons)?;
-            start = add_days(end, 1)?;
+    /// A pupil's agenda from what was read: the days asked, first to last,
+    /// the days not read said unread. None read at all: a fault.
+    fn agenda(&mut self, pupil: &Pupil, reading: Reading, french: bool) -> Result<Agenda, Fault> {
+        let (Some(first), Some(last)) = (reading.planned.iter().map(|r| r.0).min(), reading.planned.iter().map(|r| r.1).max()) else {
+            return Err(Fault::Changed("no day asked".into()));
+        };
+        if reading.read == 0 {
+            return Err(reading.failed.unwrap_or_else(|| Fault::Unreachable(format!("no day from {first} to {last} could be read"))));
         }
-        if read == 0 {
-            return Err(Fault::Unreachable(format!("no day from {first} to {last} could be read")));
+        if let Some(fault) = &reading.failed {
+            self.host.log(&format!("a pupil's agenda stopped: {}; the days not asked keep what they had", fault.detail()));
         }
-        let mut events: Vec<Event> = lessons.values().filter_map(event).collect();
+        let mut events: Vec<Event> = reading.lessons.values().filter_map(event).collect();
         events.sort_by(|a, b| (a.start, &a.uid).cmp(&(b.start, &b.uid)));
         let name = match (french, pupil.first_name.is_empty()) {
             (true, false) => format!("Emploi du temps\u{202f}: {}", pupil.first_name),
@@ -431,8 +721,12 @@ impl Session<'_> {
             (false, true) => "Timetable".to_string(),
         };
         let calendar = Calendar { product: PRODUCT.into(), name: name.clone(), events }.text();
-        let unread = unread.into_iter().filter_map(|day| day_period(day, &pupil.zone)).collect();
-        // The days asked, first to last, in the pupil's school's zone: Sioul removes a lesson of
+        // Unread: the days the server failed on, those not asked (a fault, the call's requests
+        // spent, a wait), and any day between the near weeks and the year that was not planned.
+        let mut unread = reading.unread;
+        unread.extend(gaps(first, last, &reading.planned)?);
+        let unread = unread_periods(unread, &pupil.zone)?;
+        // The days asked, first to last, in the pupil's school's zone: Sioul removes an event of
         // them it no longer finds, the unread days aside.
         let period = day_period(first, &pupil.zone).zip(day_period(last, &pupil.zone)).map(|(first, last)| Period { from: first.from, until: last.until });
         // A pupil's lessons are the child's own time, not the reader's: not busy by default.
@@ -441,9 +735,10 @@ impl Session<'_> {
 
     /// One request of `/agendas` from `start` to `end` (TS `index.ts:557-587`;
     /// HA `api.py:1134-1142`); a range answering 500 halved until the bad
-    /// day is alone, then that day said unread (HA `api.py:1176-1207`).
-    #[allow(clippy::too_many_arguments)]
-    fn range(&mut self, pupil: &Pupil, start: Date, end: Date, halvings: &mut u32, unread: &mut Vec<Date>, read: &mut usize, lessons: &mut BTreeMap<String, Value>) -> Result<(), Fault> {
+    /// day is alone, then that day said unread (HA `api.py:1176-1207`). A
+    /// range not asked (the gateway asked to wait, the call's requests spent)
+    /// is said unread.
+    fn range(&mut self, pupil: &Pupil, start: Date, end: Date, reading: &mut Reading) -> Result<(), Fault> {
         let query = url::form(&[
             ("filter[student.id]", pupil.id.as_str()),
             ("filter[date][GE]", &start.to_string()),
@@ -455,37 +750,139 @@ impl Session<'_> {
                 for day in jsonapi::flatten(&document).as_array().into_iter().flatten() {
                     for lesson in day["lessons"].as_array().into_iter().flatten() {
                         if let Some(id) = lesson["id"].as_str() {
-                            lessons.insert(id.to_string(), lesson.clone());
+                            reading.lessons.insert(id.to_string(), lesson.clone());
                         }
                     }
                 }
-                *read += days_between(start, end);
+                reading.read += days_between(start, end);
+                Ok(())
+            }
+            Err(Fault::Wait(_) | Fault::Spent) => {
+                reading.unread.push((start, end));
                 Ok(())
             }
             Err(Fault::Status(500, _)) if start == end => {
                 self.host.log(&format!("agendas: 500 for {start} alone; that day keeps what it had"));
-                unread.push(start);
+                reading.unread.push((start, start));
                 Ok(())
             }
-            Err(Fault::Status(500, _)) if *halvings == 0 => {
+            Err(Fault::Status(500, _)) if reading.halvings == 0 => {
                 self.host.log(&format!("agendas: 500 for {start}..{end}, no halving left; those days keep what they had"));
-                let mut day = start;
-                while day <= end {
-                    unread.push(day);
-                    day = add_days(day, 1)?;
-                }
+                reading.unread.push((start, end));
                 Ok(())
             }
             Err(Fault::Status(500, _)) => {
-                *halvings -= 1;
+                reading.halvings -= 1;
                 let middle = add_days(start, (end - start).get_days() as i64 / 2)?;
                 self.host.log(&format!("agendas: 500 for {start}..{end}; halved"));
-                self.range(pupil, start, middle, halvings, unread, read, lessons)?;
-                self.range(pupil, add_days(middle, 1)?, end, halvings, unread, read, lessons)
+                self.range(pupil, start, middle, reading)?;
+                self.range(pupil, add_days(middle, 1)?, end, reading)
             }
-            Err(fault) => Err(fault),
+            Err(fault) => {
+                reading.unread.push((start, end));
+                Err(fault)
+            }
         }
     }
+}
+
+/// The days from `first` to `last` that no range of `asked` covers.
+fn gaps(first: Date, last: Date, asked: &[(Date, Date)]) -> Result<Vec<(Date, Date)>, Fault> {
+    let mut sorted = asked.to_vec();
+    sorted.sort();
+    let mut out = Vec::new();
+    let mut next = first;
+    for (start, end) in sorted {
+        if start > next {
+            out.push((next, add_days(start, -1)?));
+        }
+        if end >= next {
+            next = add_days(end, 1)?;
+        }
+    }
+    if next <= last {
+        out.push((next, last));
+    }
+    Ok(out)
+}
+
+/// Unread ranges of days as periods of the school's zone, 31 days each at
+/// most (Sioul's bound), in order, each day once.
+fn unread_periods(mut ranges: Vec<(Date, Date)>, zone: &TimeZone) -> Result<Vec<Period>, Fault> {
+    ranges.sort();
+    let mut merged: Vec<(Date, Date)> = Vec::new();
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= add_days(last.1, 1)? => last.1 = std::cmp::max(last.1, end),
+            _ => merged.push((start, end)),
+        }
+    }
+    let mut out = Vec::new();
+    for (start, end) in merged {
+        let mut from = start;
+        while from <= end {
+            let until = std::cmp::min(add_days(from, 30)?, end);
+            if let Some(period) = day_period(from, zone).zip(day_period(until, zone)).map(|(a, b)| Period { from: a.from, until: b.until }) {
+                out.push(period);
+            }
+            from = add_days(until, 1)?;
+        }
+    }
+    Ok(out)
+}
+
+/// An académie's holidays as an agenda of their own: whole days, free time,
+/// each with the category of school holidays; none when there are none (an
+/// empty answer never empties what Sioul holds).
+fn holiday_agenda(academy: &str, found: &[holidays::Holiday], french: bool) -> Option<Agenda> {
+    let first = found.iter().map(|h| h.first).min()?;
+    let last = found.iter().map(|h| h.resume).max()?.yesterday().ok()?;
+    let paris = jiff::tz::db().get(ZONE).unwrap_or(TimeZone::UTC);
+    let category = if french { "Vacances scolaires" } else { "School holidays" };
+    let description = if french { format!("Calendrier scolaire du ministère de l'Éducation nationale\u{a0}: {academy}") } else { format!("The French Ministry of Education's school calendar: {academy}") };
+    let midnight = |day: Date| day.to_zoned(TimeZone::UTC).ok().map(|at| at.timestamp().as_second());
+    let events: Vec<Event> = found
+        .iter()
+        .filter_map(|h| {
+            let hash = h.name.bytes().fold(0x811c_9dc5u32, |acc, b| (acc ^ u32::from(b)).wrapping_mul(0x0100_0193));
+            Some(Event {
+                uid: format!("holiday-{}-{hash:08x}@skolengo", h.first),
+                start: midnight(h.first)?,
+                end: midnight(h.resume)?,
+                summary: if french { h.name.clone() } else { holidays::english(&h.name).to_string() },
+                location: None,
+                description: Some(description.clone()),
+                cancelled: false,
+                transparent: true,
+                all_day: true,
+                categories: vec![category.to_string()],
+                person: None,
+            })
+        })
+        .collect();
+    let name = if french { format!("Vacances scolaires\u{202f}: {academy}") } else { format!("School holidays: {academy}") };
+    let calendar = Calendar { product: PRODUCT.into(), name: name.clone(), events }.text();
+    let period = day_period(first, &paris).zip(day_period(last, &paris)).map(|(a, b)| Period { from: a.from, until: b.until });
+    Some(Agenda { id: holiday_agenda_id(academy), name, calendar, period, unread: Vec::new(), busy: false })
+}
+
+/// The id of an académie's holidays: `holidays-` and its name in plain lower-case letters.
+fn holiday_agenda_id(academy: &str) -> String {
+    let plain: String = academy
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'à' | 'â' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'î' | 'ï' => 'i',
+            'ô' | 'ö' => 'o',
+            'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            c if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        })
+        .collect();
+    format!("holidays-{}", agenda_id(&plain))
 }
 
 /// A short name of a path for the log: no query, no identifier.

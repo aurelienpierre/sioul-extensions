@@ -34,6 +34,7 @@ hosts = [
     "sso1.skolengo.com",
     "sso2.skolengo.com",
     "sso.schulen.be",
+    "data.education.gouv.fr",
 ]
 sign_in = "skoapp-prod://sign-in-callback"
 # Written at each release from the publisher's own build, signed only when the
