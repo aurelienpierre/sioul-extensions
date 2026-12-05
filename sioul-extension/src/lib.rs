@@ -184,6 +184,13 @@ pub struct Call {
     /// (a refresh token), never the password.
     #[serde(default)]
     pub credentials: Option<Credentials>,
+    /// On a `refresh` call: the memo the extension handed back with its last
+    /// reply on this device ([`Refreshed::memo`]), as it was; none on a
+    /// first run, after Remove, when it handed none back, or from a Sioul
+    /// before 3 December 2026, which keeps no memo: an extension assumes none
+    /// at any time.
+    #[serde(default)]
+    pub memo: Option<String>,
 }
 
 impl Call {
@@ -456,12 +463,66 @@ impl RefreshReply {
     }
 }
 
+/// The most a memo weighs, escaped as the next call carries it ([`memo_weight`]).
+pub const MOST_MEMO: usize = 65_536;
+
+/// What a memo weighs in the call that hands it back: its JSON string,
+/// escaped, with its quotes (a `"` or a new line weighs 2, a control
+/// character 6).
+pub fn memo_weight(memo: &str) -> usize {
+    serde_json::to_string(memo).map(|text| text.len()).unwrap_or(usize::MAX)
+}
+
+/// The whole reply to a `refresh` call, for an extension that keeps a memo:
+/// a [`RefreshReply`]'s keys, and beside them `memo`, left out of the JSON
+/// when there is none.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Refreshed {
+    pub reply: RefreshReply,
+    /// What the extension keeps between its runs on this device (the day of
+    /// its last full read, a list it fetched): Sioul keeps it on this device
+    /// only, never shares, sends nor logs it, and hands it back in the next
+    /// `refresh` call ([`Call::memo`]). A text replaces the one kept, `""`
+    /// forgets it, none leaves it as it is (a reply with only a problem loses
+    /// nothing). [`MOST_MEMO`] at most, weighed escaped ([`memo_weight`]):
+    /// past that, Sioul takes nothing of the reply. Not a secret: a token
+    /// stays in the secret. A Sioul before 3 December 2026 passes over it.
+    pub memo: Option<String>,
+}
+
+impl From<RefreshReply> for Refreshed {
+    /// A reply that says nothing of the memo.
+    fn from(reply: RefreshReply) -> Self {
+        Self { reply, ..Self::default() }
+    }
+}
+
+impl Serialize for Refreshed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        let mut reply = serde_json::to_value(&self.reply).map_err(S::Error::custom)?;
+        if let Some(memo) = &self.memo {
+            reply["memo"] = Value::String(memo.clone());
+        }
+        reply.serialize(serializer)
+    }
+}
+
 /// An extension: what it does for each call. Its file exports it with [`export!`].
 pub trait Extension {
     /// The person pressed Sign in…
     fn sign_in(host: &mut dyn Host, call: &Call) -> SignInReply;
-    /// Sioul wants the extension's data now.
-    fn refresh(host: &mut dyn Host, call: &Call) -> RefreshReply;
+    /// Sioul wants the extension's data now: its agendas and contacts. By
+    /// default none (an extension that keeps a memo answers
+    /// [`Extension::refreshed`] instead).
+    fn refresh(_host: &mut dyn Host, _call: &Call) -> RefreshReply {
+        RefreshReply::default()
+    }
+    /// The whole reply to `refresh`, what Sioul is handed: by default
+    /// [`Extension::refresh`]'s, with nothing said of the memo.
+    fn refreshed(host: &mut dyn Host, call: &Call) -> Refreshed {
+        Refreshed { reply: Self::refresh(host, call), ..Refreshed::default() }
+    }
 }
 
 /// One call, as JSON text in and out: what the module's export runs, and
@@ -473,7 +534,7 @@ pub fn run<E: Extension>(host: &mut dyn Host, call: &[u8]) -> String {
         Ok(call) if call.interface != INTERFACE => json!({ "problem": Problem::new(ProblemKind::Changed, format!("interface {} asked, {INTERFACE} spoken", call.interface)) }),
         Ok(call) => match call.call.as_str() {
             "sign-in" => E::sign_in(host, &call).to_json(),
-            "refresh" => serde_json::to_value(E::refresh(host, &call)).unwrap_or(Value::Null),
+            "refresh" => serde_json::to_value(E::refreshed(host, &call)).unwrap_or(Value::Null),
             other => json!({ "problem": Problem::new(ProblemKind::Changed, format!("an unknown call: {other}")) }),
         },
     };
@@ -569,6 +630,29 @@ mod tests {
         }
     }
 
+    /// An extension that keeps a memo: the one handed back, one more mark.
+    struct Memo;
+
+    impl Extension for Memo {
+        fn sign_in(_: &mut dyn Host, _: &Call) -> SignInReply {
+            SignInReply::SignedIn
+        }
+
+        fn refreshed(_: &mut dyn Host, call: &Call) -> Refreshed {
+            Refreshed { memo: Some(format!("{}+", call.memo.as_deref().unwrap_or(""))), ..Refreshed::default() }
+        }
+    }
+
+    #[test]
+    fn a_memo_crosses_both_ways() {
+        let mut host = standin::StandIn::new(1_795_046_400);
+        let reply: Value = serde_json::from_str(&run::<Memo>(&mut host, br#"{"interface":1,"call":"refresh"}"#)).unwrap();
+        assert_eq!((reply["memo"].as_str(), &reply["agendas"]), (Some("+"), &json!([])), "none from a Sioul that keeps none");
+        let reply: Value = serde_json::from_str(&run::<Memo>(&mut host, br#"{"interface":1,"call":"refresh","memo":"a \"b\""}"#)).unwrap();
+        assert_eq!(reply["memo"], "a \"b\"+");
+        assert_eq!(memo_weight("a \"b\""), 9, "escaped, with its quotes");
+    }
+
     #[test]
     fn calls_and_replies_cross_as_json() {
         let mut host = standin::StandIn::new(1_795_046_400);
@@ -582,6 +666,7 @@ mod tests {
         assert_eq!(reply["agendas"][0]["busy"], json!(false), "the agenda carries its busy suggestion");
         assert_eq!(reply["problem"], Value::Null);
         assert_eq!(reply.get("contacts"), None, "an extension that brings no contacts says nothing of them");
+        assert_eq!(reply.get("memo"), None, "an extension that keeps no memo says nothing of it");
         for wrong in [&br#"{"interface":2,"call":"refresh"}"#[..], br#"{"interface":1,"call":"dance"}"#, b"not json"] {
             let reply: Value = serde_json::from_str(&run::<Echo>(&mut host, wrong)).unwrap();
             assert_eq!(reply["problem"]["kind"], "changed", "{}", String::from_utf8_lossy(wrong));
