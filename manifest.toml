@@ -1,9 +1,9 @@
 # Sioul's extensions: the list Sioul reads (docs/extensions.md in Sioul's
-# repository). Signed by hand, detached, into manifest.toml.sig (README.md,
-# "Making a release"); Sioul refuses it unsigned, or signed by another key.
+# repository), trusted by its origin: read from this repository on GitHub
+# alone, each file held to its sha256 below (README.md, "Making a release").
 format = 1
-# Grows by one with each manifest signed: Sioul refuses a lower one than the
-# last it accepted, so that an older manifest cannot be served again.
+# Grows by one with each manifest published: Sioul refuses a lower one than
+# the last it accepted, so that an older manifest cannot be served again.
 serial = 5
 
 [[extension]]
@@ -37,8 +37,8 @@ hosts = [
     "data.education.gouv.fr",
 ]
 sign_in = "skoapp-prod://sign-in-callback"
-# Written at each release from the publisher's own build, signed only when the
-# automation's is the same (README.md); this hash is that of tools/build.sh with
+# Written at each release from the publisher's own build, published only when
+# the automation's is the same (README.md); this hash is that of tools/build.sh with
 # Rust 1.99.0 at the commit that tags skolengo-0.2.0.
 file = "https://github.com/aurelienpierre/sioul-extensions/releases/download/skolengo-0.2.0/skolengo-0.2.0.wasm"
 sha256 = "b8d4c756f658431fc0adc6773095c0a948e8e58f6a76a952d9944dac687a5b21"
@@ -57,8 +57,8 @@ hosts = [
     "product.api.euwest1.prod.planityapp.com",
 ]
 credentials = ["email", "password", "web-address"]
-# Written at each release from the publisher's own build, signed only when the
-# automation's is the same (README.md); this hash is that of tools/build.sh with
+# Written at each release from the publisher's own build, published only when
+# the automation's is the same (README.md); this hash is that of tools/build.sh with
 # Rust 1.99.0 at the commit that tags planity-0.2.2.
 file = "https://github.com/aurelienpierre/sioul-extensions/releases/download/planity-0.2.2/planity-0.2.2.wasm"
 sha256 = "acfe92a225337a4537611bff75e875e3e885ea8f30577f0cb96094ca71603354"

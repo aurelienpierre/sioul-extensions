@@ -3,9 +3,10 @@
 # Builds an extension's file from the sources at a tag `<id>-<version>`
 # (skolengo-0.1.0), with a fixed Rust, runs the tests on recorded answers
 # first, attaches the file and its SHA-256 to the release of that tag, and
-# prints the hash in the log. It signs nothing and needs no secret of its
-# own: the manifest is signed by hand, on a computer, never here (README.md,
-# "Making a release").
+# prints the hash in the log. It needs no secret of its own, and never
+# writes the manifest: the publisher names a file in it only after building
+# the same tag on a computer and finding the same hash (README.md, "Making a
+# release").
 #
 # Two jobs, so that the code of the dependencies (their build scripts, their
 # macros) never runs beside a token that can write: `build` tests and builds
@@ -100,8 +101,8 @@ jobs:
       - name: Attach them to the release of its tag
         run: |
           {
-            echo "Built by this repository's automation from the tag's sources; nothing here is signed."
-            echo "The manifest names this file's SHA-256 once the publisher has built the same tag, found the same hash, and signed the manifest by hand."
+            echo "Built by this repository's automation from the tag's sources."
+            echo "The manifest names this file's SHA-256 once the publisher has built the same tag and found the same hash."
             echo
             echo '```'
             cat out/build.txt
