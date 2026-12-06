@@ -42,14 +42,16 @@
 //!   a week back to four ahead, three requests a pupil.
 //! - **The far weeks once a day** on each device: the school year from 1
 //!   September to the day before its summer holidays (the Ministry's, else 10
-//!   July), the near weeks aside, some twenty requests a pupil. When it was
-//!   last read is kept in Sioul's memo of this device; a Sioul that keeps no
+//!   July), the near weeks aside, some twenty requests a pupil, read
+//!   [`FAR_PER_CALL`] ranges a refresh until done (a whole year in one call
+//!   came near Sioul's computation bound for two pupils). When that read last
+//!   began, and what is left of it, are kept in Sioul's memo of this device; a Sioul that keeps no
 //!   memo (before 3 December 2026, 0.1.0 among them) reads the near weeks
 //!   alone, as Skolengo 0.1.0 did, rather than the whole year at each refresh.
 //! - **Within Sioul's bounds**: 100 requests a call, of which this extension
 //!   asks [`MOST_ASKS`] at most, the near weeks of every pupil first; the days
-//!   it could not ask are said unread, and what Sioul had there stays until
-//!   the next day's read, whose far weeks begin with another pupil.
+//!   it could not ask are said unread, and what Sioul had there stays; the
+//!   year's ranges not asked wait for the next refresh.
 //! - **Days that answer 500** (the summer after the last period, HA
 //!   `coordinator.py:303-309`), alone or once the halvings are spent, are
 //!   kept in the memo and left unasked by the near weeks' refreshes, said
@@ -99,6 +101,12 @@ const AHEAD: i64 = 28;
 /// The far weeks of the year are read again once this much has passed
 /// (seconds): about once a day, at the first refresh past 21 hours.
 const WHOLE_EVERY: i64 = 21 * 3600;
+/// The far weeks' ranges read in one call at most, the rest at the next
+/// refreshes: Sioul gives a call 4 billion steps of computation, and a whole
+/// year of two pupils (44 ranges of a full timetable with its homework) took
+/// some 3 billion in its interpreter (review of 6 December 2026); 16 ranges
+/// and the near weeks of five pupils take about half of that.
+pub const FAR_PER_CALL: usize = 16;
 /// The requests this extension makes in one call at most: Sioul allows 100,
 /// a few kept for a renewal and the holidays.
 pub const MOST_ASKS: usize = 90;
@@ -367,9 +375,13 @@ struct Memo {
     /// A hash of the account's user: a memo left by another account is not this one's.
     #[serde(default)]
     account: String,
-    /// When the far weeks were last read (seconds since 1970); 0: never.
+    /// When the last read of the far weeks began (seconds since 1970); 0: never.
     #[serde(default)]
     whole: i64,
+    /// The far weeks' ranges still to read in that read, in order (a hash of
+    /// the pupil's id, first day, last day): [`FAR_PER_CALL`] a refresh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    far: Vec<(String, String, String)>,
     /// Nothing asked of the gateway before then (seconds since 1970).
     #[serde(default)]
     wait: i64,
@@ -586,14 +598,9 @@ impl Session<'_> {
     fn refresh(&mut self, french: bool, keeps_memo: bool) -> Result<RefreshReply, Fault> {
         let pupils = self.pupils()?;
         let now = Timestamp::from_second(self.now).map_err(|_| Fault::Changed("the time does not read".into()))?;
-        let due = self.memo.whole == 0 || self.now - self.memo.whole >= WHOLE_EVERY || self.memo.whole > self.now;
+        // A new read of the far weeks begins once a day, when the last one is done.
+        let due = self.memo.far.is_empty() && (self.memo.whole == 0 || self.now - self.memo.whole >= WHOLE_EVERY || self.memo.whole > self.now);
         let whole = due && keeps_memo;
-        let said = match (whole, keeps_memo) {
-            (true, _) => "the whole year",
-            (false, true) => "the near weeks",
-            (false, false) => "the near weeks (this Sioul keeps no memo: the whole year needs a Sioul of 3 December 2026 or later)",
-        };
-        self.host.log(&format!("refresh: {} pupil(s), {said}", pupils.len()));
         // Each académie's holidays for its pupils' school year, read first: they bound the year.
         let mut by_academy: BTreeMap<&'static str, Vec<holidays::Holiday>> = BTreeMap::new();
         for pupil in &pupils {
@@ -611,8 +618,8 @@ impl Session<'_> {
             self.host.log(&format!("{unknown} pupil(s) at a school without a French académie found from its postcode: no holidays for them"));
         }
         self.memo.holidays.retain(|kept| by_academy.contains_key(kept.academy.as_str()));
-        // The near weeks of every pupil first, then the far weeks: a call's requests spent leave the far days unread.
-        let mut plans: Vec<(Vec<(Date, Date)>, Vec<(Date, Date)>)> = Vec::new();
+        let mut near_plans: Vec<Vec<(Date, Date)>> = Vec::new();
+        let mut far_list: Vec<(String, String, String)> = Vec::new();
         let mut readings: Vec<Reading> = pupils.iter().map(|_| Reading::new()).collect();
         let hashes: Vec<String> = pupils.iter().map(|p| account_hash(&p.id)).collect();
         for (i, pupil) in pupils.iter().enumerate() {
@@ -626,7 +633,7 @@ impl Session<'_> {
                 readings[i].unread.push((a, b));
                 readings[i].skipped += days_between(a, b);
             }
-            let far = if whole {
+            let far: Vec<(Date, Date)> = if whole {
                 let year = holidays::school_year(today);
                 let first = Date::new(year, 9, 1).map_err(|_| Fault::Changed("a date out of range".into()))?;
                 let unsaid = Date::new(year + 1, LAST_DAY_UNSAID.0, LAST_DAY_UNSAID.1).map_err(|_| Fault::Changed("a date out of range".into()))?;
@@ -635,40 +642,50 @@ impl Session<'_> {
             } else {
                 Vec::new()
             };
-            let near_chunks = to_ask.into_iter().map(|(a, b)| chunks(a, b)).collect::<Result<Vec<_>, _>>()?.concat();
-            plans.push((near_chunks, far));
+            if whole {
+                far_list.extend(far.into_iter().map(|(a, b)| (hashes[i].clone(), a.to_string(), b.to_string())));
+            }
+            near_plans.push(to_ask.into_iter().map(|(a, b)| chunks(a, b)).collect::<Result<Vec<_>, _>>()?.concat());
         }
-        // The far weeks begin with another pupil each day: when a call's requests are spent
-        // (five pupils and more), every pupil's year still comes within a few days.
-        let turn = usize::try_from(self.now.div_euclid(86_400)).unwrap_or(0) % pupils.len().max(1);
-        for pass in 0..2 {
-            for i in (0..pupils.len()).map(|k| if pass == 0 { k } else { (k + turn) % pupils.len() }) {
-                let pupil = &pupils[i];
-                let ranges = if pass == 0 { &plans[i].0 } else { &plans[i].1 };
-                for &(start, end) in ranges {
-                    readings[i].planned.push((start, end));
-                    // A pupil whose reading stopped: the rest of its days are not asked, and keep what they had.
-                    if readings[i].failed.is_some() {
-                        readings[i].unread.push((start, end));
-                        continue;
-                    }
-                    if let Err(fault) = self.range(pupil, start, end, &mut readings[i]) {
-                        // The end of the sign-in ends everything; another fault leaves the other pupils' agendas.
-                        if matches!(fault.problem().kind, ProblemKind::SignIn) {
-                            return Err(fault);
-                        }
-                        readings[i].failed = Some(fault);
-                    }
-                }
+        if whole {
+            self.memo.whole = self.now;
+            self.memo.far = far_list;
+        }
+        // The far weeks still to read, of pupils still there, a piece at a time (none for a Sioul that keeps no memo).
+        self.memo.far.retain(|(hash, _, _)| hashes.contains(hash));
+        let piece: Vec<(usize, Date, Date)> = if keeps_memo {
+            self.memo.far.iter().take(FAR_PER_CALL).filter_map(|(hash, a, b)| Some((hashes.iter().position(|h| h == hash)?, a.parse().ok()?, b.parse().ok()?))).collect()
+        } else {
+            Vec::new()
+        };
+        let left = self.memo.far.len().saturating_sub(piece.len());
+        let said = if !keeps_memo {
+            "the near weeks (this Sioul keeps no memo: the whole year needs a Sioul of 3 December 2026 or later)".to_string()
+        } else if piece.is_empty() {
+            "the near weeks".to_string()
+        } else {
+            format!("the near weeks and {} range(s) of the year{}, {left} left", piece.len(), if whole { " (its read begins)" } else { "" })
+        };
+        self.host.log(&format!("refresh: {} pupil(s), {said}", pupils.len()));
+        // The near weeks of every pupil first, then the piece of far weeks: a call's requests spent leave its days unread.
+        for (i, pupil) in pupils.iter().enumerate() {
+            for &(start, end) in &near_plans[i] {
+                self.plan_range(pupil, start, end, &mut readings[i])?;
             }
         }
-        // Spent: a request was refused for it (all answered with the last one is not spent). The
-        // year counts as read for the day all the same, its days not asked said unread: asking it
-        // again at every refresh would spend the call's requests at every refresh.
-        let spent = self.spent;
-        if whole && self.waited.is_none() {
-            self.memo.whole = self.now;
+        // A range of the piece is done once asked (read, or its failing days found); one not asked
+        // (the gateway asked to wait, the call's requests spent) waits for the next refresh.
+        let mut done = 0usize;
+        for &(i, start, end) in &piece {
+            let before = (self.waited.is_some(), self.spent);
+            self.plan_range(&pupils[i], start, end, &mut readings[i])?;
+            if before != (false, false) || self.waited.is_some() || self.spent {
+                break;
+            }
+            done += 1;
         }
+        self.memo.far.drain(..done);
+        let spent = self.spent;
         // The days found answering 500: a whole read replaces what was known, a near one adds to it.
         let mut failing: Vec<(String, String, String)> = Vec::new();
         for (hash, reading) in hashes.iter().zip(&readings) {
@@ -697,7 +714,7 @@ impl Session<'_> {
             }
         }
         if spent {
-            self.host.log(&format!("the {MOST_ASKS} requests of a call are spent: the days not asked keep what they had until the next day's read"));
+            self.host.log(&format!("the {MOST_ASKS} requests of a call are spent: the days not asked keep what they had, the year's go on at the next refresh"));
         }
         if self.waited.is_some() {
             reply.problem.get_or_insert(Problem::new(ProblemKind::Unreachable, "the gateway asked to wait: the days not asked keep what they had"));
@@ -708,6 +725,24 @@ impl Session<'_> {
             }
         }
         Ok(reply)
+    }
+
+    /// One range of a pupil's plan: asked unless the pupil's reading stopped
+    /// (then said unread); the end of the sign-in ends the refresh, another
+    /// fault stops that pupil's reading alone.
+    fn plan_range(&mut self, pupil: &Pupil, start: Date, end: Date, reading: &mut Reading) -> Result<(), Fault> {
+        reading.planned.push((start, end));
+        if reading.failed.is_some() {
+            reading.unread.push((start, end));
+            return Ok(());
+        }
+        if let Err(fault) = self.range(pupil, start, end, reading) {
+            if matches!(fault.problem().kind, ProblemKind::SignIn) {
+                return Err(fault);
+            }
+            reading.failed = Some(fault);
+        }
+        Ok(())
     }
 
     /// The days known to answer 500 for the pupil whose id hashes to `hash`.

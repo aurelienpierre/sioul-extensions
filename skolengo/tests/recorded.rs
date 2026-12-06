@@ -368,52 +368,62 @@ fn ranges_of(host: &StandIn, pupil: &str) -> Vec<(String, String)> {
 #[test]
 fn the_whole_year_once_a_day_the_near_weeks_at_each_refresh() {
     let mut host = stand_in(Platform { bad_day: None, ..Platform::default() });
-    signed_in(&mut host, NOW + 86_400);
-    // No memo yet (a first run): the whole year.
+    signed_in(&mut host, NOW + 3 * 86_400);
+    // No memo yet (a first run): the read of the year begins, 16 of its ranges a refresh.
     let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": null }));
     assert_eq!(reply["problem"], Value::Null, "{:?}", host.log);
     let alex = ranges_of(&host, ALEX);
-    // The near weeks first (a week back, four ahead), then 1 September to the day before Toulouse's
-    // summer holidays (the departure, Saturday 3 July 2027, is still a class day).
+    // The near weeks first (a week back, four ahead), then the year from 1 September.
     assert_eq!(alex[0], ("2026-11-11".into(), "2026-11-25".into()));
-    assert_eq!(alex.iter().map(|r| r.0.as_str()).min(), Some("2026-09-01"));
-    assert_eq!(alex.iter().map(|r| r.1.as_str()).max(), Some("2027-07-03"));
-    // Every day once: fifteen days a request, none asked twice.
-    let days: usize = alex.iter().map(|(a, b)| (b.parse::<jiff::civil::Date>().unwrap() - a.parse::<jiff::civil::Date>().unwrap()).get_days() as usize + 1).sum();
-    assert_eq!(days, 306, "1 September 2026 to 3 July 2027");
-    assert_eq!(alex.len(), 22, "3 near, 19 far: {alex:?}");
-    // Sam's school is in Bordeaux: the same summer, its own académie asked.
-    assert_eq!(ranges_of(&host, SAM).iter().map(|r| r.1.as_str()).max(), Some("2027-07-03"));
-    let period = &reply["agendas"][0]["period"];
-    assert_eq!(period, &json!({ "from": "2026-08-31T22:00:00Z", "until": "2027-07-03T22:00:00Z" }));
-    assert_eq!(reply["agendas"][0]["unread"], json!([]));
-    // The requests of a whole year: the account, two académies' holidays, 22 ranges a pupil.
-    assert_eq!(host.asked.len(), 1 + 2 + 44);
+    assert_eq!(alex[3], ("2026-09-01".into(), "2026-09-15".into()));
+    assert_eq!(alex.len(), 3 + crate::FAR_PER_CALL);
+    // The account, two académies' holidays, three near ranges a pupil, and the piece of the year.
+    assert_eq!(host.asked.len(), 1 + 2 + 6 + crate::FAR_PER_CALL);
+    assert_eq!(reply["agendas"][0]["period"]["from"], "2026-08-31T22:00:00Z");
     let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
     assert_eq!((memo["whole"].as_i64(), memo["account"].as_str()), (Some(NOW), Some(account_hash(USER).as_str())));
-    assert!(!reply["memo"].as_str().unwrap().contains(USER), "the memo names no account");
-    // The next refresh, three hours later, with that memo: the near weeks alone, the holidays kept.
-    let memo = reply["memo"].as_str().unwrap().to_string();
-    host.asked.clear();
-    host.now = NOW + 3 * 3_600;
-    let again = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo }));
-    assert_eq!(again["problem"], Value::Null, "{:?}", host.log);
-    assert_eq!(host.asked.len(), 1 + 3 + 3, "the account and three ranges a pupil: {:?}", host.asked.iter().map(|r| &r.url).collect::<Vec<_>>());
-    assert!(!host.asked.iter().any(|r| r.url.starts_with(holidays::RECORDS)));
-    assert_eq!(again["agendas"][0]["period"], json!({ "from": "2026-11-10T23:00:00Z", "until": "2026-12-16T23:00:00Z" }), "only the near weeks: the far ones keep what they had");
-    assert_eq!(again["agendas"][2]["calendar"], reply["agendas"][2]["calendar"], "the holidays from the memo, the same bytes");
-    // A day later: the whole year again.
-    let memo = again["memo"].as_str().unwrap().to_string();
+    assert_eq!(memo["far"].as_array().unwrap().len(), 2 * 19 - crate::FAR_PER_CALL);
+    assert!(!reply["memo"].as_str().unwrap().contains(USER) && !reply["memo"].as_str().unwrap().contains(ALEX), "the memo names no account and no pupil");
+    // The next refreshes, three hours apart, read the rest, then the near weeks alone.
+    let mut asked_alex: Vec<(String, String)> = alex.clone();
+    let mut asked_sam: Vec<(String, String)> = ranges_of(&host, SAM);
+    let mut memo = reply["memo"].clone();
+    let mut counts = Vec::new();
+    for k in 1..=3 {
+        host.asked.clear();
+        host.now = NOW + k * 3 * 3_600;
+        let again = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo }));
+        assert_eq!(again["problem"], Value::Null, "{:?}", host.log);
+        assert!(!host.asked.iter().any(|r| r.url.starts_with(holidays::RECORDS)), "the holidays from the memo");
+        asked_alex.extend(ranges_of(&host, ALEX));
+        asked_sam.extend(ranges_of(&host, SAM));
+        counts.push(host.asked.len());
+        memo = again["memo"].clone();
+        if k == 3 {
+            assert_eq!(again["agendas"][0]["period"], json!({ "from": "2026-11-10T23:00:00Z", "until": "2026-12-16T23:00:00Z" }), "only the near weeks: the far ones keep what they had");
+        }
+    }
+    assert_eq!(counts, vec![1 + 6 + 16, 1 + 6 + 6, 1 + 6], "{counts:?}");
+    // Over those refreshes, every day of the year once: 1 September to the day before Toulouse's
+    // summer holidays (the departure, Saturday 3 July 2027, is still a class day), and Sam's Bordeaux the same.
+    for asked in [&mut asked_alex, &mut asked_sam] {
+        asked.sort();
+        asked.dedup();
+        let days: usize = asked.iter().map(|(a, b)| (b.parse::<jiff::civil::Date>().unwrap() - a.parse::<jiff::civil::Date>().unwrap()).get_days() as usize + 1).sum();
+        assert_eq!((asked.len(), days), (22, 306), "{asked:?}");
+        assert_eq!(asked.iter().map(|r| r.1.as_str()).max(), Some("2027-07-03"));
+    }
+    // A day after the read began: the next one begins.
     host.asked.clear();
     host.now = NOW + 22 * 3_600;
     call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo }));
-    assert_eq!(ranges_of(&host, ALEX).len(), 22);
+    assert_eq!(ranges_of(&host, ALEX).len(), 3 + crate::FAR_PER_CALL);
     // Another account's memo is no memo.
     let foreign = json!({ "v": 1, "account": account_hash("ESKO-U-other"), "whole": NOW, "wait": NOW + 9_999 }).to_string();
     host.asked.clear();
     host.now = NOW;
     call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": foreign }));
-    assert_eq!(ranges_of(&host, ALEX).len(), 22, "read whole, its wait not taken");
+    assert_eq!(ranges_of(&host, ALEX).len(), 3 + crate::FAR_PER_CALL, "the year's read begins, its wait not taken");
     // A Sioul that keeps no memo (before 3 December 2026: no key `memo` in its call) would ask
     // the whole year at every refresh: the near weeks alone, as Skolengo 0.1.0 read them.
     host.asked.clear();
@@ -477,31 +487,38 @@ fn holidays_unreachable_keep_the_last_read_and_never_empty_a_calendar() {
 #[test]
 fn a_server_asking_to_wait_is_left_alone() {
     let mut host = stand_in(Platform { bad_day: None, wait_from: Some(5), ..Platform::default() });
-    signed_in(&mut host, NOW + 3_600);
+    signed_in(&mut host, NOW + 3 * 86_400);
     let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": null }));
     // The fifth range answered 429: nothing more asked of the gateway, the rest unread, said.
     assert_eq!(host.asked.iter().filter(|r| r.url.contains("/agendas?")).count(), 5);
     assert_eq!(reply["problem"]["kind"], "unreachable");
-    let alex = &reply["agendas"][0];
-    assert_eq!(alex["period"], json!({ "from": "2026-08-31T22:00:00Z", "until": "2027-07-03T22:00:00Z" }));
-    assert!(alex["unread"].as_array().unwrap().len() >= 10, "the far days not asked keep what they had: {}", alex["unread"]);
     let sam = reply["agendas"][1]["unread"].as_array().unwrap();
-    assert!(sam.len() >= 9, "Sam's far days, in periods of 31 days at most: {sam:?}");
-    // Its wait kept: a refresh before its end asks nothing; the whole year still due after it.
+    assert!(!sam.is_empty(), "Sam's near days not asked keep what they had: {sam:?}");
+    // Its wait kept, and the year's ranges, none asked: a refresh before its end asks nothing.
     let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
-    assert_eq!((memo["wait"].as_i64(), memo["whole"].as_i64()), (Some(NOW + 120), Some(0)));
+    assert_eq!((memo["wait"].as_i64(), memo["whole"].as_i64(), memo["far"].as_array().map(Vec::len)), (Some(NOW + 120), Some(NOW), Some(38)));
     host.asked.clear();
     host.now = NOW + 60;
     let soon = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": reply["memo"] }));
     assert!(host.asked.is_empty());
     assert_eq!((soon["problem"]["kind"].as_str(), soon.get("memo")), (Some("unreachable"), None), "the memo left as it is");
+    // After the wait, the year's read goes on where it stood.
+    let mut host = stand_in(Platform { bad_day: None, ..Platform::default() });
+    signed_in(&mut host, NOW + 3 * 86_400);
+    host.now = NOW + 3 * 3_600;
+    let after = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": reply["memo"] }));
+    assert_eq!(after["problem"], Value::Null, "{:?}", host.log);
+    assert_eq!(ranges_of(&host, ALEX)[3], ("2026-09-01".into(), "2026-09-15".into()));
+    let memo: Value = serde_json::from_str(after["memo"].as_str().unwrap()).unwrap();
+    assert_eq!((memo["wait"].as_i64(), memo["far"].as_array().map(Vec::len)), (Some(0), Some(38 - crate::FAR_PER_CALL)));
 }
 
 #[test]
-fn a_call_s_requests_spent_leave_the_far_days_unread() {
-    // Five pupils at the same school: a whole year is some 105 ranges, more than a call may ask.
+fn a_large_family_s_year_comes_within_the_day() {
+    // Five pupils at the same school: a whole year is some 110 ranges, more than a call may ask
+    // and more than its computation allows: 16 of them a refresh, the near weeks of all each time.
     let mut host = stand_in(Platform { bad_day: None, ..Platform::default() });
-    signed_in(&mut host, NOW + 3_600);
+    signed_in(&mut host, NOW + 3 * 86_400);
     let mut users: Value = serde_json::from_str(&recorded("users-info-parent.json")).unwrap();
     let ids: Vec<String> = (3..=7).map(|n| format!("ESKO-P-00000000-0000-4000-8000-00000000000{n}")).collect();
     users["data"]["relationships"]["students"]["data"] = Value::Array(ids.iter().map(|id| json!({ "id": id, "type": "student" })).collect());
@@ -519,68 +536,37 @@ fn a_call_s_requests_spent_leave_the_far_days_unread() {
         }
         inner(request)
     });
-    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": null }));
-    assert_eq!(host.asked.len(), MOST_ASKS);
-    let agendas = reply["agendas"].as_array().unwrap();
-    assert_eq!(agendas.len(), 6, "five timetables and Toulouse's holidays");
-    // Every pupil's near weeks were asked first.
-    for id in &ids {
-        assert!(ranges_of(&host, id).contains(&("2026-11-11".into(), "2026-11-25".into())), "{id}");
-    }
-    assert_eq!(agendas[0]["unread"], json!([]), "the first pupil's year whole");
-    assert!(!agendas[4]["unread"].as_array().unwrap().is_empty(), "the last pupil's far days unread");
-    let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
-    assert_eq!(memo["whole"], NOW, "read for the day: asking the year at every refresh would spend 90 requests at each");
-    assert!(host.log.iter().any(|l| l.contains("requests of a call are spent")), "{:?}", host.log);
-    // Three hours later: the near weeks alone, as for any family.
-    signed_in(&mut host, NOW + 3 * 86_400);
-    host.asked.clear();
-    host.now = NOW + 3 * 3_600;
-    call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": reply["memo"] }));
-    assert_eq!(host.asked.len(), 1 + 5 * 3, "the account and three ranges a pupil");
-    // The next day, the far weeks begin with the second pupil: the first one's wait their turn.
-    signed_in(&mut host, NOW + 3 * 86_400);
-    host.asked.clear();
-    host.now = NOW + 86_400;
-    let next = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": reply["memo"] }));
-    let agendas = next["agendas"].as_array().unwrap();
-    assert_eq!(agendas[1]["unread"], json!([]), "the second pupil's year whole");
-    assert!(!agendas[0]["unread"].as_array().unwrap().is_empty(), "the first pupil's far days wait a day");
-}
-
-/// All the call's requests answered, the last one included: not spent, the
-/// year read (1 + 4 × 22 + a renewal = 90 requests).
-#[test]
-fn a_call_that_uses_its_last_request_is_not_spent() {
-    let mut host = stand_in(Platform { bad_day: None, ..Platform::default() });
-    signed_in(&mut host, NOW - 10);
-    let mut users: Value = serde_json::from_str(&recorded("users-info-parent.json")).unwrap();
-    let ids: Vec<String> = (3..=6).map(|n| format!("ESKO-P-00000000-0000-4000-8000-00000000000{n}")).collect();
-    users["data"]["relationships"]["students"]["data"] = Value::Array(ids.iter().map(|id| json!({ "id": id, "type": "student" })).collect());
-    for id in &ids {
-        users["included"].as_array_mut().unwrap().push(json!({ "id": id, "type": "student", "attributes": { "firstName": "Pupil" }, "relationships": { "school": { "data": { "id": "SKO-E-00000000-0000-4000-8000-00000000000a", "type": "school" } } } }));
-    }
-    let users = users.to_string();
-    let mut inner = web(Platform { bad_day: None, ..Platform::default() });
-    host.web = Box::new(move |request: &Request| {
-        if request.url.contains("/users-info/") {
-            return Answer::new(200, users.clone());
+    let mut memo = Value::Null;
+    let mut asked: Vec<(String, String, String)> = Vec::new();
+    let mut refreshes = 0;
+    for k in 0..8 {
+        host.asked.clear();
+        host.now = NOW + k * 3 * 3_600;
+        let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo }));
+        assert_eq!(reply["problem"], Value::Null, "{:?}", host.log);
+        assert_eq!(reply["agendas"].as_array().unwrap().len(), 6, "five timetables and Toulouse's holidays");
+        assert!(host.asked.len() <= 1 + 1 + 15 + crate::FAR_PER_CALL && host.asked.len() < MOST_ASKS, "{}", host.asked.len());
+        for id in &ids {
+            let ranges = ranges_of(&host, id);
+            assert!(ranges.len() >= 3 && ranges[0].0.as_str() >= "2026-11-11" && ranges[0].0.as_str() <= "2026-11-12", "every pupil's near weeks first, at each refresh: {id} {ranges:?}");
+            asked.extend(ranges_of(&host, id).into_iter().map(|(a, b)| (id.clone(), a, b)));
         }
-        if request.url.contains("/agendas?") {
-            return Answer::new(200, r#"{"data": []}"#);
+        memo = reply["memo"].clone();
+        let left: Value = serde_json::from_str(memo.as_str().unwrap()).unwrap();
+        refreshes += 1;
+        if left["far"].as_array().is_none_or(Vec::is_empty) {
+            break;
         }
-        inner(request)
-    });
-    // The holidays kept: one renewal, the account, 88 ranges.
-    let first = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo_read(3_600) }));
-    let memo: Value = serde_json::from_str(first["memo"].as_str().unwrap()).unwrap();
-    let kept = json!({ "v": 1, "account": account_hash(USER), "whole": 0, "wait": 0, "holidays": memo["holidays"] }).to_string();
-    signed_in(&mut host, NOW - 10);
-    host.asked.clear();
-    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": kept }));
-    assert_eq!(host.asked.len(), MOST_ASKS, "{:?}", host.log);
+    }
+    assert!(refreshes <= 7, "the year read within 21 hours: {refreshes} refreshes");
+    asked.sort();
+    asked.dedup();
+    for id in &ids {
+        // The year's ranges (the near weeks moved a day meanwhile): 1 September to 10 November, 17 December to 3 July.
+        let far = asked.iter().filter(|(p, a, b)| p == id && (b.as_str() <= "2026-11-10" || a.as_str() >= "2026-12-17")).count();
+        assert_eq!(far, 19, "each pupil's whole year: {id}");
+    }
     assert!(!host.log.iter().any(|l| l.contains("requests of a call are spent")), "{:?}", host.log);
-    assert!(reply["agendas"].as_array().unwrap().iter().all(|a| a["unread"] == json!([])));
 }
 
 #[test]
