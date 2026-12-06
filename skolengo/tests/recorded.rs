@@ -591,3 +591,47 @@ fn days_between_the_year_and_the_near_weeks_are_unread() {
     assert_eq!(periods.len(), 2, "60 days in two periods of 31 at most");
     assert_eq!((periods[0].from.as_str(), periods[1].until.as_str()), ("2026-12-31T23:00:00Z", "2027-03-01T23:00:00Z"));
 }
+
+/// The summer: every day after the year's last class day answers 500 (HA
+/// `coordinator.py:303-309`). The first refresh halves its ranges and finds
+/// them; the next ones, until the day's whole read, ask none of them again
+/// and bring agendas whose days are all unread, no problem said.
+#[test]
+fn summer_days_answering_500_are_asked_once_a_day() {
+    // 20 July 2027: the near weeks, 13 July to 17 August, all in Toulouse's and Bordeaux's summer.
+    const JULY: i64 = 1_816_077_600;
+    let mut host = stand_in(Platform { bad_day: None, ..Platform::default() });
+    signed_in(&mut host, JULY + 3 * 86_400);
+    host.now = JULY;
+    let mut inner = web(Platform { bad_day: None, ..Platform::default() });
+    host.web = Box::new(move |request: &Request| {
+        if request.url.contains("/agendas?") {
+            let until = param(&request.url, "filter[date][LE]");
+            return if until.as_str() >= "2027-07-04" { Answer::new(500, "{\"errors\":[{\"status\":\"500\"}]}") } else { Answer::new(200, r#"{"data": []}"#) };
+        }
+        inner(request)
+    });
+    let near_memo = json!({ "v": 1, "account": account_hash(USER), "whole": JULY - 3_600, "wait": 0 }).to_string();
+    let first = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": near_memo }));
+    let halved = host.asked.iter().filter(|r| r.url.contains("/agendas?")).count();
+    assert!(halved > 6, "the first refresh halves its ranges: {halved}");
+    let memo: Value = serde_json::from_str(first["memo"].as_str().unwrap()).unwrap();
+    assert!(memo["failing"].as_array().is_some_and(|f| !f.is_empty()), "{memo}");
+    assert!(!first["memo"].as_str().unwrap().contains(ALEX), "the memo names no pupil");
+    // Three hours later: none of those days asked again, both timetables come all unread, no problem.
+    host.asked.clear();
+    host.now = JULY + 3 * 3_600;
+    let later = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": first["memo"] }));
+    assert_eq!(host.asked.iter().filter(|r| r.url.contains("/agendas?")).count(), 0, "{:?}", host.log);
+    assert_eq!(later["problem"], Value::Null, "{:?}", host.log);
+    let alex = &later["agendas"][0];
+    assert_eq!(alex["name"], "Timetable: Alex");
+    assert_eq!(alex["period"], json!({ "from": "2027-07-12T22:00:00Z", "until": "2027-08-17T22:00:00Z" }));
+    assert_eq!(alex["unread"], json!([{ "from": "2027-07-12T22:00:00Z", "until": "2027-08-12T22:00:00Z" }, { "from": "2027-08-12T22:00:00Z", "until": "2027-08-17T22:00:00Z" }]));
+    // The next day's whole read asks them again (one new day of the near weeks aside, each refresh asks none).
+    host.asked.clear();
+    host.now = JULY + 86_400;
+    let memo = later["memo"].clone();
+    call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo }));
+    assert!(host.asked.iter().filter(|r| r.url.contains("/agendas?")).count() > 2 * 19, "the near weeks halved again, and the year: {}", host.asked.len());
+}

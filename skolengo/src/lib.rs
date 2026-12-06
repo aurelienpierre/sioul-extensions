@@ -49,6 +49,10 @@
 //!   asks [`MOST_ASKS`] at most, the near weeks of every pupil first; the days
 //!   it could not ask are said unread, and what Sioul had there stays until
 //!   the next day's read, whose far weeks begin with another pupil.
+//! - **Days that answer 500** (the summer after the last period, HA
+//!   `coordinator.py:303-309`), alone or once the halvings are spent, are
+//!   kept in the memo and left unasked by the near weeks' refreshes, said
+//!   unread; the day's whole read asks them again.
 //! - **A server that asks to wait** (429 or 503) is asked nothing more in
 //!   this call; its `Retry-After` (else a quarter of an hour) is kept in the
 //!   memo, and no refresh before it asks the gateway anything.
@@ -370,6 +374,11 @@ struct Memo {
     wait: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     holidays: Vec<KeptHolidays>,
+    /// Days that answered 500 at the last read, by pupil (a hash of its id,
+    /// first day, last day): the near weeks' refreshes leave them unasked
+    /// until the next whole read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    failing: Vec<(String, String, String)>,
 }
 
 /// One académie's holidays for one school year, as last read.
@@ -410,7 +419,8 @@ fn account_hash(sub: &str) -> String {
 }
 
 /// What one pupil's refresh read: the lessons, the ranges asked and those
-/// left unread, how many days were read, the halvings left.
+/// left unread, how many days were read, the halvings left, the days found
+/// answering 500, and how many days known to answer 500 were left unasked.
 struct Reading {
     lessons: BTreeMap<String, Value>,
     planned: Vec<(Date, Date)>,
@@ -418,12 +428,28 @@ struct Reading {
     read: usize,
     halvings: u32,
     failed: Option<Fault>,
+    failing: Vec<(Date, Date)>,
+    skipped: usize,
 }
 
 impl Reading {
     fn new() -> Self {
-        Self { lessons: BTreeMap::new(), planned: Vec::new(), unread: Vec::new(), read: 0, halvings: HALVINGS, failed: None }
+        Self { lessons: BTreeMap::new(), planned: Vec::new(), unread: Vec::new(), read: 0, halvings: HALVINGS, failed: None, failing: Vec::new(), skipped: 0 }
     }
+}
+
+/// The days of `range` outside every range of `known`, and those inside, each in order.
+fn split_known(range: (Date, Date), known: &[(Date, Date)]) -> Result<(Vec<(Date, Date)>, Vec<(Date, Date)>), Fault> {
+    let mut inside: Vec<(Date, Date)> = known.iter().map(|&(a, b)| (a.max(range.0), b.min(range.1))).filter(|(a, b)| a <= b).collect();
+    inside.sort();
+    let mut merged: Vec<(Date, Date)> = Vec::new();
+    for (a, b) in inside {
+        match merged.last_mut() {
+            Some(last) if a <= add_days(last.1, 1)? => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    Ok((gaps(range.0, range.1, &merged)?, merged))
 }
 
 /// The ranges of `CHUNK` days from `first` to `last`.
@@ -573,9 +599,19 @@ impl Session<'_> {
         self.memo.holidays.retain(|kept| by_academy.contains_key(kept.academy.as_str()));
         // The near weeks of every pupil first, then the far weeks: a call's requests spent leave the far days unread.
         let mut plans: Vec<(Vec<(Date, Date)>, Vec<(Date, Date)>)> = Vec::new();
-        for pupil in &pupils {
+        let mut readings: Vec<Reading> = pupils.iter().map(|_| Reading::new()).collect();
+        let hashes: Vec<String> = pupils.iter().map(|p| account_hash(&p.id)).collect();
+        for (i, pupil) in pupils.iter().enumerate() {
             let today = now.to_zoned(pupil.zone.clone()).date();
             let near = (add_days(today, -BEFORE)?, add_days(today, AHEAD)?);
+            // Between two whole reads, the days that answered 500 at the last are not asked again.
+            let known: Vec<(Date, Date)> = if whole { Vec::new() } else { self.failing_of(&hashes[i]) };
+            let (to_ask, left) = split_known(near, &known)?;
+            for &(a, b) in &left {
+                readings[i].planned.push((a, b));
+                readings[i].unread.push((a, b));
+                readings[i].skipped += days_between(a, b);
+            }
             let far = if whole {
                 let year = holidays::school_year(today);
                 let first = Date::new(year, 9, 1).map_err(|_| Fault::Changed("a date out of range".into()))?;
@@ -585,9 +621,9 @@ impl Session<'_> {
             } else {
                 Vec::new()
             };
-            plans.push((chunks(near.0, near.1)?, far));
+            let near_chunks = to_ask.into_iter().map(|(a, b)| chunks(a, b)).collect::<Result<Vec<_>, _>>()?.concat();
+            plans.push((near_chunks, far));
         }
-        let mut readings: Vec<Reading> = pupils.iter().map(|_| Reading::new()).collect();
         // The far weeks begin with another pupil each day: when a call's requests are spent
         // (five pupils and more), every pupil's year still comes within a few days.
         let turn = usize::try_from(self.now.div_euclid(86_400)).unwrap_or(0) % pupils.len().max(1);
@@ -619,6 +655,17 @@ impl Session<'_> {
         if whole && self.waited.is_none() {
             self.memo.whole = self.now;
         }
+        // The days found answering 500: a whole read replaces what was known, a near one adds to it.
+        let mut failing: Vec<(String, String, String)> = Vec::new();
+        for (hash, reading) in hashes.iter().zip(&readings) {
+            let mut days = if whole { Vec::new() } else { self.failing_of(hash) };
+            days.extend(reading.failing.iter().copied());
+            let all = days.iter().map(|d| d.0).min().zip(days.iter().map(|d| d.1).max());
+            if let Some(all) = all {
+                failing.extend(split_known(all, &days)?.1.into_iter().map(|(a, b)| (hash.clone(), a.to_string(), b.to_string())));
+            }
+        }
+        self.memo.failing = failing;
         let mut reply = RefreshReply::default();
         for (pupil, reading) in pupils.iter().zip(readings) {
             match self.agenda(pupil, reading, french) {
@@ -647,6 +694,11 @@ impl Session<'_> {
             }
         }
         Ok(reply)
+    }
+
+    /// The days known to answer 500 for the pupil whose id hashes to `hash`.
+    fn failing_of(&self, hash: &str) -> Vec<(Date, Date)> {
+        self.memo.failing.iter().filter(|(h, _, _)| h == hash).filter_map(|(_, a, b)| Some((a.parse().ok()?, b.parse().ok()?))).collect()
     }
 
     /// An académie's holidays for the school year beginning in `year`: kept
@@ -717,7 +769,8 @@ impl Session<'_> {
         let (Some(first), Some(last)) = (reading.planned.iter().map(|r| r.0).min(), reading.planned.iter().map(|r| r.1).max()) else {
             return Err(Fault::Changed("no day asked".into()));
         };
-        if reading.read == 0 {
+        // Nothing read: a fault, unless every day was one known to answer 500 (the summer), left unread.
+        if reading.read == 0 && (reading.skipped == 0 || reading.failed.is_some()) {
             return Err(reading.failed.unwrap_or_else(|| Fault::Unreachable(format!("no day from {first} to {last} could be read"))));
         }
         if let Some(fault) = &reading.failed {
@@ -775,11 +828,13 @@ impl Session<'_> {
             Err(Fault::Status(500, _)) if start == end => {
                 self.host.log(&format!("agendas: 500 for {start} alone; that day keeps what it had"));
                 reading.unread.push((start, start));
+                reading.failing.push((start, start));
                 Ok(())
             }
             Err(Fault::Status(500, _)) if reading.halvings == 0 => {
                 self.host.log(&format!("agendas: 500 for {start}..{end}, no halving left; those days keep what they had"));
                 reading.unread.push((start, end));
+                reading.failing.push((start, end));
                 Ok(())
             }
             Err(Fault::Status(500, _)) => {
