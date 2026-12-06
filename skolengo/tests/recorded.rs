@@ -643,3 +643,18 @@ fn summer_days_answering_500_are_asked_once_a_day() {
     call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo }));
     assert!(host.asked.iter().filter(|r| r.url.contains("/agendas?")).count() > 2 * 19, "the near weeks halved again, and the year: {}", host.asked.len());
 }
+
+/// A school whose postcode gives no French académie (here none at all): no
+/// holidays for its pupil, and the log says so; the other school's come.
+#[test]
+fn a_school_without_an_academie_is_said_and_brings_no_holidays() {
+    let mut host = stand_in(Platform::default());
+    signed_in(&mut host, NOW + 3_600);
+    let users = recorded("users-info-parent.json").replace("\"zipCode\": \"33000\",", "");
+    let mut inner = web(Platform::default());
+    host.web = Box::new(move |request: &Request| if request.url.contains("/users-info/") { Answer::new(200, users.clone()) } else { inner(request) });
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo_read(3_600) }));
+    let ids: Vec<&str> = reply["agendas"].as_array().unwrap().iter().filter_map(|a| a["id"].as_str()).collect();
+    assert!(ids.contains(&"holidays-toulouse") && !ids.contains(&"holidays-bordeaux"), "{ids:?}");
+    assert!(host.log.iter().any(|l| l.contains("1 pupil(s) at a school without a French académie")), "{:?}", host.log);
+}

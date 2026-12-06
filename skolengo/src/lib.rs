@@ -605,6 +605,11 @@ impl Session<'_> {
                 }
             }
         }
+        // A school outside France, without a postcode, or one the table does not know: said, never guessed.
+        let unknown = pupils.iter().filter(|p| p.academy.is_none()).count();
+        if unknown > 0 {
+            self.host.log(&format!("{unknown} pupil(s) at a school without a French académie found from its postcode: no holidays for them"));
+        }
         self.memo.holidays.retain(|kept| by_academy.contains_key(kept.academy.as_str()));
         // The near weeks of every pupil first, then the far weeks: a call's requests spent leave the far days unread.
         let mut plans: Vec<(Vec<(Date, Date)>, Vec<(Date, Date)>)> = Vec::new();
