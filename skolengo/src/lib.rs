@@ -44,7 +44,8 @@
 //!   September to the day before its summer holidays (the Ministry's, else 10
 //!   July), the near weeks aside, some twenty requests a pupil. When it was
 //!   last read is kept in Sioul's memo of this device; a Sioul that keeps no
-//!   memo (before 3 December 2026) has the whole year read at each refresh.
+//!   memo (before 3 December 2026, 0.1.0 among them) reads the near weeks
+//!   alone, as Skolengo 0.1.0 did, rather than the whole year at each refresh.
 //! - **Within Sioul's bounds**: 100 requests a call, of which this extension
 //!   asks [`MOST_ASKS`] at most, the near weeks of every pupil first; the days
 //!   it could not ask are said unread, and what Sioul had there stays until
@@ -151,7 +152,7 @@ impl Extension for Skolengo {
             return Refreshed::from(RefreshReply::problem(ProblemKind::Unreachable, "the gateway asked to wait"));
         }
         let mut session = Session { host, kept, renewed: false, asked: 0, spent: false, waited: None, memo, now };
-        let reply = match session.refresh(call.french()) {
+        let reply = match session.refresh(call.french(), call.keeps_memo) {
             Ok(reply) => reply,
             Err(fault) => {
                 session.host.log(&format!("refresh: {}", fault.detail()));
@@ -580,11 +581,19 @@ impl Session<'_> {
         }
     }
 
-    fn refresh(&mut self, french: bool) -> Result<RefreshReply, Fault> {
+    /// The pupils' agendas and their schools' holidays; the whole year only
+    /// when Sioul keeps a memo (`keeps_memo`), which spaces it out to once a day.
+    fn refresh(&mut self, french: bool, keeps_memo: bool) -> Result<RefreshReply, Fault> {
         let pupils = self.pupils()?;
         let now = Timestamp::from_second(self.now).map_err(|_| Fault::Changed("the time does not read".into()))?;
-        let whole = self.memo.whole == 0 || self.now - self.memo.whole >= WHOLE_EVERY || self.memo.whole > self.now;
-        self.host.log(&format!("refresh: {} pupil(s), {}", pupils.len(), if whole { "the whole year" } else { "the near weeks" }));
+        let due = self.memo.whole == 0 || self.now - self.memo.whole >= WHOLE_EVERY || self.memo.whole > self.now;
+        let whole = due && keeps_memo;
+        let said = match (whole, keeps_memo) {
+            (true, _) => "the whole year",
+            (false, true) => "the near weeks",
+            (false, false) => "the near weeks (this Sioul keeps no memo: the whole year needs a Sioul of 3 December 2026 or later)",
+        };
+        self.host.log(&format!("refresh: {} pupil(s), {said}", pupils.len()));
         // Each académie's holidays for its pupils' school year, read first: they bound the year.
         let mut by_academy: BTreeMap<&'static str, Vec<holidays::Holiday>> = BTreeMap::new();
         for pupil in &pupils {

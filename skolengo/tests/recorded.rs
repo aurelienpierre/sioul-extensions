@@ -369,8 +369,8 @@ fn ranges_of(host: &StandIn, pupil: &str) -> Vec<(String, String)> {
 fn the_whole_year_once_a_day_the_near_weeks_at_each_refresh() {
     let mut host = stand_in(Platform { bad_day: None, ..Platform::default() });
     signed_in(&mut host, NOW + 86_400);
-    // No memo (a first run, or a Sioul that keeps none): the whole year.
-    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en" }));
+    // No memo yet (a first run): the whole year.
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": null }));
     assert_eq!(reply["problem"], Value::Null, "{:?}", host.log);
     let alex = ranges_of(&host, ALEX);
     // The near weeks first (a week back, four ahead), then 1 September to the day before Toulouse's
@@ -414,6 +414,14 @@ fn the_whole_year_once_a_day_the_near_weeks_at_each_refresh() {
     host.now = NOW;
     call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": foreign }));
     assert_eq!(ranges_of(&host, ALEX).len(), 22, "read whole, its wait not taken");
+    // A Sioul that keeps no memo (before 3 December 2026: no key `memo` in its call) would ask
+    // the whole year at every refresh: the near weeks alone, as Skolengo 0.1.0 read them.
+    host.asked.clear();
+    let old = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en" }));
+    assert_eq!(old["problem"], Value::Null, "{:?}", host.log);
+    assert_eq!(ranges_of(&host, ALEX).len(), 3);
+    assert_eq!(old["agendas"][0]["period"], json!({ "from": "2026-11-10T23:00:00Z", "until": "2026-12-16T23:00:00Z" }));
+    assert!(old["agendas"].as_array().unwrap().iter().any(|a| a["id"] == "holidays-toulouse"), "the holidays all the same");
 }
 
 #[test]
@@ -470,7 +478,7 @@ fn holidays_unreachable_keep_the_last_read_and_never_empty_a_calendar() {
 fn a_server_asking_to_wait_is_left_alone() {
     let mut host = stand_in(Platform { bad_day: None, wait_from: Some(5), ..Platform::default() });
     signed_in(&mut host, NOW + 3_600);
-    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en" }));
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": null }));
     // The fifth range answered 429: nothing more asked of the gateway, the rest unread, said.
     assert_eq!(host.asked.iter().filter(|r| r.url.contains("/agendas?")).count(), 5);
     assert_eq!(reply["problem"]["kind"], "unreachable");
@@ -511,7 +519,7 @@ fn a_call_s_requests_spent_leave_the_far_days_unread() {
         }
         inner(request)
     });
-    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en" }));
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": null }));
     assert_eq!(host.asked.len(), MOST_ASKS);
     let agendas = reply["agendas"].as_array().unwrap();
     assert_eq!(agendas.len(), 6, "five timetables and Toulouse's holidays");
