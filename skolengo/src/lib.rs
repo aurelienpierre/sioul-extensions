@@ -47,7 +47,8 @@
 //!   memo (before 3 December 2026) has the whole year read at each refresh.
 //! - **Within Sioul's bounds**: 100 requests a call, of which this extension
 //!   asks [`MOST_ASKS`] at most, the near weeks of every pupil first; the days
-//!   it could not ask are said unread, and what Sioul had there stays.
+//!   it could not ask are said unread, and what Sioul had there stays until
+//!   the next day's read, whose far weeks begin with another pupil.
 //! - **A server that asks to wait** (429 or 503) is asked nothing more in
 //!   this call; its `Retry-After` (else a quarter of an hour) is kept in the
 //!   memo, and no refresh before it asks the gateway anything.
@@ -145,7 +146,7 @@ impl Extension for Skolengo {
             host.log(&format!("the gateway asked to wait {} s more; nothing asked", memo.wait - now));
             return Refreshed::from(RefreshReply::problem(ProblemKind::Unreachable, "the gateway asked to wait"));
         }
-        let mut session = Session { host, kept, renewed: false, asked: 0, waited: None, memo, now };
+        let mut session = Session { host, kept, renewed: false, asked: 0, spent: false, waited: None, memo, now };
         let reply = match session.refresh(call.french()) {
             Ok(reply) => reply,
             Err(fault) => {
@@ -333,6 +334,8 @@ struct Session<'h> {
     renewed: bool,
     /// Requests made in this call ([`MOST_ASKS`] at most).
     asked: usize,
+    /// A request was refused for the call's requests being spent.
+    spent: bool,
     /// The gateway asked to wait until then (seconds since 1970): nothing more is asked of it.
     waited: Option<i64>,
     memo: Memo,
@@ -463,6 +466,7 @@ impl Session<'_> {
     /// One request, counted against the call's: past [`MOST_ASKS`], none.
     fn ask(&mut self, request: &Request) -> Result<Answer, Fault> {
         if self.asked >= MOST_ASKS {
+            self.spent = true;
             return Err(Fault::Spent);
         }
         self.asked += 1;
@@ -584,8 +588,12 @@ impl Session<'_> {
             plans.push((chunks(near.0, near.1)?, far));
         }
         let mut readings: Vec<Reading> = pupils.iter().map(|_| Reading::new()).collect();
+        // The far weeks begin with another pupil each day: when a call's requests are spent
+        // (five pupils and more), every pupil's year still comes within a few days.
+        let turn = usize::try_from(self.now.div_euclid(86_400)).unwrap_or(0) % pupils.len().max(1);
         for pass in 0..2 {
-            for (i, pupil) in pupils.iter().enumerate() {
+            for i in (0..pupils.len()).map(|k| if pass == 0 { k } else { (k + turn) % pupils.len() }) {
+                let pupil = &pupils[i];
                 let ranges = if pass == 0 { &plans[i].0 } else { &plans[i].1 };
                 for &(start, end) in ranges {
                     readings[i].planned.push((start, end));
@@ -604,8 +612,11 @@ impl Session<'_> {
                 }
             }
         }
-        let spent = self.asked >= MOST_ASKS;
-        if whole && self.waited.is_none() && !spent {
+        // Spent: a request was refused for it (all answered with the last one is not spent). The
+        // year counts as read for the day all the same, its days not asked said unread: asking it
+        // again at every refresh would spend the call's requests at every refresh.
+        let spent = self.spent;
+        if whole && self.waited.is_none() {
             self.memo.whole = self.now;
         }
         let mut reply = RefreshReply::default();
@@ -625,7 +636,7 @@ impl Session<'_> {
             }
         }
         if spent {
-            self.host.log(&format!("the {MOST_ASKS} requests of a call are spent: the days not asked keep what they had"));
+            self.host.log(&format!("the {MOST_ASKS} requests of a call are spent: the days not asked keep what they had until the next day's read"));
         }
         if self.waited.is_some() {
             reply.problem.get_or_insert(Problem::new(ProblemKind::Unreachable, "the gateway asked to wait: the days not asked keep what they had"));

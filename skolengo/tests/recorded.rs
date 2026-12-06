@@ -522,8 +522,57 @@ fn a_call_s_requests_spent_leave_the_far_days_unread() {
     assert_eq!(agendas[0]["unread"], json!([]), "the first pupil's year whole");
     assert!(!agendas[4]["unread"].as_array().unwrap().is_empty(), "the last pupil's far days unread");
     let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
-    assert_eq!(memo["whole"], 0, "the year is asked again at the next refresh");
+    assert_eq!(memo["whole"], NOW, "read for the day: asking the year at every refresh would spend 90 requests at each");
     assert!(host.log.iter().any(|l| l.contains("requests of a call are spent")), "{:?}", host.log);
+    // Three hours later: the near weeks alone, as for any family.
+    signed_in(&mut host, NOW + 3 * 86_400);
+    host.asked.clear();
+    host.now = NOW + 3 * 3_600;
+    call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": reply["memo"] }));
+    assert_eq!(host.asked.len(), 1 + 5 * 3, "the account and three ranges a pupil");
+    // The next day, the far weeks begin with the second pupil: the first one's wait their turn.
+    signed_in(&mut host, NOW + 3 * 86_400);
+    host.asked.clear();
+    host.now = NOW + 86_400;
+    let next = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": reply["memo"] }));
+    let agendas = next["agendas"].as_array().unwrap();
+    assert_eq!(agendas[1]["unread"], json!([]), "the second pupil's year whole");
+    assert!(!agendas[0]["unread"].as_array().unwrap().is_empty(), "the first pupil's far days wait a day");
+}
+
+/// All the call's requests answered, the last one included: not spent, the
+/// year read (1 + 4 × 22 + a renewal = 90 requests).
+#[test]
+fn a_call_that_uses_its_last_request_is_not_spent() {
+    let mut host = stand_in(Platform { bad_day: None, ..Platform::default() });
+    signed_in(&mut host, NOW - 10);
+    let mut users: Value = serde_json::from_str(&recorded("users-info-parent.json")).unwrap();
+    let ids: Vec<String> = (3..=6).map(|n| format!("ESKO-P-00000000-0000-4000-8000-00000000000{n}")).collect();
+    users["data"]["relationships"]["students"]["data"] = Value::Array(ids.iter().map(|id| json!({ "id": id, "type": "student" })).collect());
+    for id in &ids {
+        users["included"].as_array_mut().unwrap().push(json!({ "id": id, "type": "student", "attributes": { "firstName": "Pupil" }, "relationships": { "school": { "data": { "id": "SKO-E-00000000-0000-4000-8000-00000000000a", "type": "school" } } } }));
+    }
+    let users = users.to_string();
+    let mut inner = web(Platform { bad_day: None, ..Platform::default() });
+    host.web = Box::new(move |request: &Request| {
+        if request.url.contains("/users-info/") {
+            return Answer::new(200, users.clone());
+        }
+        if request.url.contains("/agendas?") {
+            return Answer::new(200, r#"{"data": []}"#);
+        }
+        inner(request)
+    });
+    // The holidays kept: one renewal, the account, 88 ranges.
+    let first = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo_read(3_600) }));
+    let memo: Value = serde_json::from_str(first["memo"].as_str().unwrap()).unwrap();
+    let kept = json!({ "v": 1, "account": account_hash(USER), "whole": 0, "wait": 0, "holidays": memo["holidays"] }).to_string();
+    signed_in(&mut host, NOW - 10);
+    host.asked.clear();
+    let reply = call(&mut host, json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": kept }));
+    assert_eq!(host.asked.len(), MOST_ASKS, "{:?}", host.log);
+    assert!(!host.log.iter().any(|l| l.contains("requests of a call are spent")), "{:?}", host.log);
+    assert!(reply["agendas"].as_array().unwrap().iter().all(|a| a["unread"] == json!([])));
 }
 
 #[test]
