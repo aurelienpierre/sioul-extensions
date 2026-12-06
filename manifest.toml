@@ -41,7 +41,7 @@ sign_in = "skoapp-prod://sign-in-callback"
 # automation's is the same (README.md); this hash is that of tools/build.sh with
 # Rust 1.99.0 at the commit that tags skolengo-0.2.0.
 file = "https://github.com/aurelienpierre/sioul-extensions/releases/download/skolengo-0.2.0/skolengo-0.2.0.wasm"
-sha256 = "385f4e5c4843eb504d9e18e7e3087f4ca64bb444608e9ad128722ac35b43a9c3"
+sha256 = "b8d4c756f658431fc0adc6773095c0a948e8e58f6a76a952d9944dac687a5b21"
 
 [[extension]]
 id = "planity"
@@ -61,7 +61,7 @@ credentials = ["email", "password", "web-address"]
 # automation's is the same (README.md); this hash is that of tools/build.sh with
 # Rust 1.99.0 at the commit that tags planity-0.2.2.
 file = "https://github.com/aurelienpierre/sioul-extensions/releases/download/planity-0.2.2/planity-0.2.2.wasm"
-sha256 = "508ae4cff79e8ad85852345c52ba52ffa12918ace3570bdf3a349fddef2596be"
+sha256 = "acfe92a225337a4537611bff75e875e3e885ea8f30577f0cb96094ca71603354"
 
 [extension.fields.web-address]
 label = { en = "iCal private link", fr = "Lien iCal privé" }
