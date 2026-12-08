@@ -297,7 +297,7 @@ fn a_bad_password_or_a_missing_field_is_a_sign_in_problem() {
 fn the_link_is_checked_before_anything_and_against_the_business() {
     // A link that is not Planity's export, or that lacks its key, is refused before any call.
     for wrong in [
-        link().replacen("https://", "http://", 1),
+        link().replacen("https://", "ftp://", 1),
         link().replacen("product.api.euwest1.prod.planityapp.com", "calendar.example.org", 1),
         link().replacen("/getCalendarIcalEvents", "/getProAuthToken", 1),
         link().replacen(&format!("&key={KEY}"), "", 1),
