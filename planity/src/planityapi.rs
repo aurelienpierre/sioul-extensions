@@ -480,7 +480,7 @@ impl Link {
             return Err("the iCal private link is not Planity's calendar export");
         }
         let path = rest[authority.len()..].split('?').next().unwrap_or("");
-        if path.strip_suffix('/').unwrap_or(path) != FEED_PATH {
+        if !export_path(path) {
             return Err("the iCal private link is not a calendar export");
         }
         if path.ends_with('/') {
@@ -492,6 +492,17 @@ impl Link {
         let key = value("key").ok_or("the iCal private link has no key")?;
         Ok(Self { address, calendar, business, key })
     }
+}
+
+/// Whether a path on Planity's host is a calendar export: the one known
+/// (`FEED_PATH`, any case, a slash after it or not), or another that says it
+/// is one (`ical` in it, or a `.ics` file), since Planity may name the export
+/// anew; never another of its calls (`getProAuthToken`). The link is only
+/// ever read with a GET, and what it answers must be a calendar to be read.
+fn export_path(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let path = path.strip_suffix('/').unwrap_or(&path);
+    path == FEED_PATH.to_ascii_lowercase() || ((path.contains("ical") || path.ends_with(".ics")) && !path.contains("auth") && !path.contains("token"))
 }
 
 /// A pasted link made plain, as a phone's clipboard or keyboard may bring it:
@@ -509,6 +520,13 @@ fn plain(text: &str) -> String {
         s = s.replace("%3A", ":").replace("%3a", ":").replace("%2F", "/").replace("%2f", "/").replace("%3F", "?").replace("%3f", "?").replace("%26", "&").replace("%3D", "=").replace("%3d", "=");
     }
     s = s.replace("&amp;", "&");
+    // Only the query escaped (`…/getCalendarIcalEvents%3FcalendarId%3D…`).
+    if !s.contains('?') && s.to_ascii_lowercase().contains("%3f") {
+        s = s.replacen("%3F", "?", 1).replacen("%3f", "?", 1);
+        if let Some((head, query)) = s.split_once('?') {
+            s = format!("{head}?{}", query.replace("%3D", "=").replace("%3d", "=").replace("%26", "&"));
+        }
+    }
     let lower = s.to_ascii_lowercase();
     if let Some(at) = ["https://", "http://", "webcals://", "webcal://"].iter().filter_map(|scheme| lower.find(scheme)).min() {
         s = s[at..].to_string();
@@ -671,6 +689,7 @@ mod tests {
             good.replacen("https://", "http://", 1),
             good.replacen("https://", "HTTPS://", 1),
             good.replacen("/getCalendarIcalEvents", "/getCalendarIcalEvents/", 1),
+            good.replacen("?calendarId=", "%3FcalendarId%3D", 1).replacen("&businessId=", "%26businessId%3D", 1).replacen("&key=", "%26key%3D", 1),
             format!("Lien : {good}."),
             format!("({good})"),
             format!("\u{00AB} {good} \u{00BB}"),
@@ -680,12 +699,18 @@ mod tests {
             assert_eq!(link.address, good, "{pasted:?}");
             assert_eq!(link.key, "KEYinvented0000", "{pasted:?}");
         }
+        // Another name Planity may give its export is taken as it is.
+        for path in ["/getCalendarICalEvents", "/v2/getCalendarIcalEvents", "/calendar/ical", "/export/calendar.ics"] {
+            let other = good.replacen("/getCalendarIcalEvents", path, 1);
+            assert_eq!(Link::read(&other).map(|l| l.address), Ok(other.clone()), "{path}");
+        }
         for (wrong, why) in [
             (good.replacen("https://", "ftp://", 1), "not a web address"),
+            (good.replacen("/getCalendarIcalEvents", "/getIcalAuthToken", 1), "a token call"),
+            (good.replacen("/getCalendarIcalEvents", "/getCalendarEvents", 1), "not an export"),
             (good.replacen("product.api.euwest1.prod.planityapp.com", "product.api.euwest1.prod.planityapp.com.example.org", 1), "another host"),
             (good.replacen("product.api.euwest1.prod.planityapp.com", "product.api.euwest1.prod.planityapp.com:8443", 1), "a port"),
             (good.replacen("https://", "https://someone@", 1), "a user"),
-            (good.replacen("/getCalendarIcalEvents", "/getCalendarIcalEvents/x", 1), "another path"),
             (good.replacen("/getCalendarIcalEvents", "/getProAuthToken", 1), "another path"),
             (good.replacen("&key=KEYinvented0000", "", 1), "no key"),
             (good.replacen("key=KEYinvented0000", "key=", 1), "an empty key"),
