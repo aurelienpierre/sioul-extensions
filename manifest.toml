@@ -61,7 +61,7 @@ credentials = ["email", "password", "web-address"]
 # the automation's is the same (README.md); this hash is that of tools/build.sh with
 # Rust 1.99.0 at the commit that tags planity-0.2.5.
 file = "https://github.com/aurelienpierre/sioul-extensions/releases/download/planity-0.2.5/planity-0.2.5.wasm"
-sha256 = "ed47b42254187cc3459d8efd6e868df05fb8502218e3e74f4c40c440af37f1f1"
+sha256 = "5c1f424f3346d074655c3d440cfb132848e5387d1d52bdda5eccc937a02e0bff"
 
 [extension.fields.web-address]
 label = { en = "iCal private link", fr = "Lien iCal privé" }
