@@ -4,7 +4,7 @@
 format = 1
 # Grows by one with each manifest published: Sioul refuses a lower one than
 # the last it accepted, so that an older manifest cannot be served again.
-serial = 7
+serial = 8
 
 [[extension]]
 id = "skolengo"
@@ -83,8 +83,8 @@ woken_by = ["notifications@github.com"]
 # a year's life (the address Sioul's own connector opened); Sioul's form opens
 # it in the system's browser. On github.com, the domain api.github.com is under.
 make_token = "https://github.com/settings/personal-access-tokens/new?name=Sioul&description=Read+issues+and+pull+requests&expires_in=366&issues=read&pull_requests=read&metadata=read"
-# Written at each release from the publisher's own build (README.md, "Making a
-# release"); the placeholder below is replaced by the hash tools/build.sh prints
-# and is signed only when the automation's build matches. Not yet built nor signed.
+# Written at each release from the publisher's own build, published only when
+# the automation's is the same (README.md); this hash is that of tools/build.sh with
+# Rust 1.99.0 at the commit that tags github-0.1.0.
 file = "https://github.com/aurelienpierre/sioul-extensions/releases/download/github-0.1.0/github-0.1.0.wasm"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+sha256 = "ec7320615e1b909e97c6c06251515d6235ef07dfb5230de9d246c107384bc0c2"
