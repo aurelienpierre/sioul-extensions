@@ -42,7 +42,10 @@
 //!    searches what closed in the last ninety days (involving you, and pull
 //!    requests whose review was asked of you) and hands it closed in every
 //!    set brought, so that a task already made of it learns it closed rather
-//!    than being let go as gone; Sioul makes no task of a closed item.
+//!    than being let go as gone; Sioul makes no task of a closed item. Three
+//!    pages a search a run: what is past them is read at the next runs, on
+//!    from the oldest change read, and until all of it is read no set is
+//!    handed whole, so that nothing is let go before it could be told it closed.
 //! 4. **The people of these threads** ([`people`]): who opened, commented on
 //!    or reviewed them in the last twelve months, as one set of contacts.
 //! 5. **GitHub's limits**: the requests one after the other; after
@@ -63,7 +66,7 @@ mod recorded;
 
 use api::{API, Client, Got, Stop};
 use items::Item;
-use memo::{Memo, Where};
+use memo::{Memo, SWEEPS, SWEPT, Where};
 use serde::{Deserialize, Serialize};
 use sioul_extension::{Call, Extension, Host, Problem, ProblemKind, RefreshReply, Refreshed, SignInReply, TaskSet, TaskState, Why, url};
 use std::collections::{BTreeMap, BTreeSet};
@@ -463,42 +466,47 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
     }
 
     // 2c. A first run: what closed in the last ninety days, closed, in every set brought, with why it was yours.
+    // Three pages a search a run; what is past them is read at the next runs, on from the oldest
+    // change read (the memo's `k`), the ninety days counted from when the read began (`s`). Until
+    // it is all read, no set is handed whole: a task of an issue completed beyond those pages would
+    // otherwise be let go as gone rather than told it closed (the GitHub review of 3 December 2026, M2).
     let mut first: BTreeMap<String, (Item, Why)> = BTreeMap::new();
-    // Until one run has read it (the memo's `d`), whatever else that run could read.
-    let mut first_read = old.d;
+    let (mut swept, mut began, mut cursors) = (old.d, old.s, old.k.clone());
     if !old.d && asked > 0 {
-        let since = &sioul_extension::ical::rfc3339(now - FIRST_DAYS * 86_400)[..10];
-        let reviews_brought = call.brings("reviews");
-        let queries = [
-            (format!("is:closed is:issue involves:@me archived:false updated:>={since}"), true, false),
-            (format!("is:closed is:pr involves:@me archived:false updated:>={since}"), true, false),
-            (format!("is:closed is:pr user-review-requested:@me archived:false updated:>={since}"), reviews_brought, true),
-        ];
-        first_read = true;
-        for (query, wanted, review) in queries {
-            if !wanted {
+        if began <= 0 {
+            began = now;
+            cursors.clear();
+        }
+        cursors.resize(SWEEPS, 0);
+        let since = &sioul_extension::ical::rfc3339(began - FIRST_DAYS * 86_400)[..10];
+        let wanted = [true, true, call.brings("reviews")];
+        let queries = [("is:closed is:issue involves:@me archived:false", false), ("is:closed is:pr involves:@me archived:false", false), ("is:closed is:pr user-review-requested:@me archived:false", true)];
+        for (index, (base, review)) in queries.into_iter().enumerate() {
+            if !wanted[index] || cursors[index] == SWEPT {
                 continue;
             }
-            let searched = search(client, &query, FIRST_PAGES)?;
-            first_read &= matches!(searched, Searched::Fresh { .. });
-            if let Searched::Fresh { items, .. } = searched {
-                for item in items.into_iter().filter(|item| item.state != TaskState::Open && !data.contains_key(&item.id)) {
-                    let why = if item.assigned.iter().any(|one| one.eq_ignore_ascii_case(login)) {
-                        Why::Assigned
-                    } else if review {
-                        Why::Review
-                    } else if item.author.as_ref().is_some_and(|author| author.id == old.a) {
-                        Why::Authored
-                    } else {
-                        Why::Mentioned
-                    };
-                    let entry = first.entry(item.id.clone()).or_insert((item, why));
-                    if items::strength(why) < items::strength(entry.1) {
-                        entry.1 = why;
-                    }
+            let query = if cursors[index] > 0 { format!("{base} updated:{since}..{}", up_to(cursors[index])) } else { format!("{base} updated:>={since}") };
+            // Not read: asked again at the next run.
+            let Searched::Fresh { items, whole } = search(client, &query, FIRST_PAGES)? else { continue };
+            let oldest = items.iter().filter_map(|item| items::seconds(&item.updated)).min();
+            cursors[index] = next_cursor(cursors[index], whole, oldest);
+            for item in items.into_iter().filter(|item| item.state != TaskState::Open && !data.contains_key(&item.id)) {
+                let why = if item.assigned.iter().any(|one| one.eq_ignore_ascii_case(login)) {
+                    Why::Assigned
+                } else if review {
+                    Why::Review
+                } else if item.author.as_ref().is_some_and(|author| author.id == old.a) {
+                    Why::Authored
+                } else {
+                    Why::Mentioned
+                };
+                let entry = first.entry(item.id.clone()).or_insert((item, why));
+                if items::strength(why) < items::strength(entry.1) {
+                    entry.1 = why;
                 }
             }
         }
+        swept = wanted.iter().zip(&cursors).all(|(wanted, cursor)| !wanted || *cursor == SWEPT);
     }
 
     // 3. The sets: what each found, and what left it handed as it is now.
@@ -507,7 +515,8 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
     let mut handed: BTreeMap<String, Item> = BTreeMap::new();
     for set in &SETS {
         let mut ids = set_found(set);
-        let mut whole = set_complete(set);
+        // Not whole while a first run's read of what closed is not all read.
+        let mut whole = set_complete(set) && swept;
         for (_, fate) in fates.iter().filter(|(id, _)| missing.get(*id).is_some_and(|sets| sets.contains(&set.id))) {
             match fate {
                 Fate::Handed(item, before) => {
@@ -583,7 +592,8 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
     let people = if call.brings(people::SET_ID) { people::read(client, &threads, &people_read, &old.p, old.a, now, &set_ids, french)? } else { people::Outcome::none(french) };
 
     // 5. The memo: each set's ids handed open, where each is, and when its people and each profile were read.
-    let mut memo = Memo { f: if asked > 0 && complete.len() == asked { now } else { old.f }, w: 0, d: first_read, p: old.p.clone(), ..Memo::fresh(old.a) };
+    let (s, k) = if swept { (0, Vec::new()) } else { (began, cursors) };
+    let mut memo = Memo { f: if asked > 0 && complete.len() == asked { now } else { old.f }, w: 0, d: swept, s, k, p: old.p.clone(), ..Memo::fresh(old.a) };
     for id in &people.asked {
         memo.p.insert(id.clone(), now.div_euclid(86_400));
     }
@@ -631,9 +641,10 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
     }
 
     client.host.log(&format!(
-        "refresh: {}; {} closed in the last {FIRST_DAYS} days (a first run); {} left a set: {} closed, {} gone, {} held for the next run ({} asked by number); {} request(s), {} of them searches",
+        "refresh: {}; {} closed in the last {FIRST_DAYS} days (a first run{}); {} left a set: {} closed, {} gone, {} held for the next run ({} asked by number); {} request(s), {} of them searches",
         lines.join(", "),
         first.len(),
+        if swept { "" } else { ", read on at the next run: no set whole until then" },
         fates.len(),
         counts.closed,
         counts.gone,
@@ -655,6 +666,28 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
         client.host.log(&format!("refresh: {}", fault.detail()));
     }
     Ok(Refreshed { reply: RefreshReply { contacts: vec![people.set], problem: said.map(|fault| fault.problem()), ..RefreshReply::default() }, tasks, memo: Some(memo.text()), let_go: vec![people::SET_ID.into()] })
+}
+
+/// An instant as a search's `updated:` range ends with it: GitHub's documented
+/// form, `YYYY-MM-DDTHH:MM:SS+00:00`.
+fn up_to(at: i64) -> String {
+    let mut text = sioul_extension::ical::rfc3339(at);
+    text.pop();
+    text + "+00:00"
+}
+
+/// Where a search of a first run's read of what closed reads on at the next
+/// run, after one run of it: [`SWEPT`] once it was read to its end; else
+/// from the oldest change it read (that instant again, its range's end
+/// counts it), or a second before where it began when it read nothing older
+/// (it always goes on); where it was when it read nothing.
+fn next_cursor(cursor: i64, whole: bool, oldest: Option<i64>) -> i64 {
+    match (whole, oldest) {
+        (true, _) => SWEPT,
+        (false, Some(oldest)) if cursor <= 0 || oldest < cursor => oldest,
+        (false, Some(_)) => cursor - 1,
+        (false, None) => cursor,
+    }
 }
 
 // ---------------------------------------------------------------- what went wrong
@@ -724,5 +757,21 @@ mod tests {
         assert_eq!(keys, SEARCHES.iter().map(|(key, _)| *key).collect::<Vec<_>>(), "each search behind one set, in the sets' order");
         assert_eq!(SETS.iter().map(|set| set.id).collect::<Vec<_>>(), ["assigned", "reviews", "authored", "mentioned"], "the sets' fixed ids, strongest first");
         assert_eq!(search_address("is:open is:pr assignee:@me archived:false", 2), "https://api.github.com/search/issues?q=is%3Aopen+is%3Apr+assignee%3A%40me+archived%3Afalse&sort=updated&order=desc&per_page=100&page=2");
+    }
+
+    /// A first run's read of what closed goes on where it stopped, always
+    /// further back, and ends once a search is read to its end (the GitHub
+    /// review of 3 December 2026, M2).
+    #[test]
+    fn a_read_of_what_closed_goes_on_from_its_oldest_change_and_always_moves() {
+        assert_eq!(next_cursor(0, true, Some(500)), SWEPT, "read to its end");
+        assert_eq!(next_cursor(900, true, None), SWEPT);
+        assert_eq!(next_cursor(0, false, Some(500)), 500, "cut at its pages: on from the oldest change read");
+        assert_eq!(next_cursor(900, false, Some(500)), 500);
+        assert_eq!(next_cursor(500, false, Some(500)), 499, "nothing older read: a second before, never the same place again");
+        assert_eq!(next_cursor(900, false, None), 900, "nothing read: the same place at the next run");
+        assert_eq!(next_cursor(0, false, None), 0);
+        assert_eq!(up_to(1_795_341_600), "2026-11-22T10:00:00+00:00", "GitHub's documented form of a time in a search");
+        assert_eq!(search_address(&format!("is:closed is:issue updated:2026-08-24..{}", up_to(1_795_341_600)), 1), "https://api.github.com/search/issues?q=is%3Aclosed+is%3Aissue+updated%3A2026-08-24..2026-11-22T10%3A00%3A00%2B00%3A00&sort=updated&order=desc&per_page=100&page=1", "the offset's + encoded, never read as a space");
     }
 }

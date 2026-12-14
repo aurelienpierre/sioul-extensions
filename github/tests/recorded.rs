@@ -287,6 +287,13 @@ impl Issue {
                 let (y, m, d) = (day[0..4].parse().unwrap(), day[5..7].parse().unwrap(), day[8..10].parse().unwrap());
                 self.updated >= sioul_extension::ical::days(y, m, d) * DAY
             }
+            // A range, both ends counted: a day, then a time as GitHub documents it (`+00:00`).
+            w if w.starts_with("updated:") && w.contains("..") => {
+                let (from, to) = w["updated:".len()..].split_once("..").unwrap();
+                let (y, m, d) = (from[0..4].parse().unwrap(), from[5..7].parse().unwrap(), from[8..10].parse().unwrap());
+                let to = crate::items::seconds(&to.replace("+00:00", "Z")).unwrap_or_else(|| panic!("a time GitHub's search reads: {to}"));
+                self.updated >= sioul_extension::ical::days(y, m, d) * DAY && self.updated <= to
+            }
             other => panic!("a qualifier the stand-in does not know: {other}"),
         })
     }
@@ -1320,6 +1327,65 @@ fn a_first_run_hands_what_closed_in_ninety_days_so_that_no_task_of_a_completed_i
     let again = host.refresh::<GitHub>("en");
     assert!(!host.asked.iter().any(|r| r.url.contains("is%3Aclosed")));
     assert!(!ids(&again, "assigned").contains(&"7000012".to_string()));
+}
+
+/// A first run whose search of what closed is cut at its pages hands no set
+/// whole, and the next runs read on from where it stopped until all of it is
+/// read: an issue completed beyond those pages is told it closed, never let
+/// go as gone (the GitHub review of 3 December 2026, M2: with every set whole,
+/// Sioul let a task of Sioul's own connector go as cancelled).
+#[test]
+fn a_first_run_cut_at_its_pages_hands_no_set_whole_and_reads_on_until_all_that_closed_is_told() {
+    let hub = usual();
+    {
+        let mut hub = hub.borrow_mut();
+        // 350 issues of the account closed in the last ninety days, the newest ten days ago, one a minute before that.
+        for n in 0..350u64 {
+            let mut closed = issue(7_100_000 + n, "octo--org/tools", 1_000 + n, false).assigned();
+            closed.closed(Some("completed"), false, 10 * DAY + n as i64 * 60);
+            hub.issues.push(closed);
+        }
+        // #12, which Sioul's own connector last said open, completed eighty days ago: past the first run's pages.
+        issue_mut(&mut hub, 7_000_012).closed(Some("completed"), false, 80 * DAY);
+    }
+    let mut host = stand_in(&hub);
+    signed_in(&mut host);
+    let reply = host.refresh::<GitHub>("en");
+    assert_eq!(reply["problem"], Value::Null, "{:?}", host.log);
+    let closures: Vec<String> = host.asked.iter().filter(|r| r.url.contains("is%3Aclosed")).map(|r| url::query_value(&r.url, "q").unwrap()).collect();
+    assert_eq!(closures.iter().filter(|q| q.contains("is:issue")).count(), 3, "three pages of issues: {closures:?}");
+    for set_id in ["assigned", "reviews", "authored", "mentioned"] {
+        assert_eq!(set(&reply, set_id)["whole"], false, "{set_id}: not whole while what closed is not all read");
+        assert!(!ids(&reply, set_id).contains(&"7000012".to_string()), "#12 is past the first run's pages");
+    }
+    assert_eq!(ids(&reply, "assigned").iter().filter(|id| id.starts_with("71")).count(), 300);
+    assert!(host.log.iter().any(|l| l.contains("read on at the next run")), "{:?}", host.log);
+    let kept = memo(&host);
+    assert_eq!((kept["d"].as_u64(), kept["s"].as_i64()), (None, Some(NOW)), "{kept}");
+    // The oldest change read: the 300th issue's, from which the next run reads on.
+    let oldest = NOW - 10 * DAY - 299 * 60;
+    assert_eq!(kept["k"], json!([oldest, -1, -1]), "issues read on from there; pull requests and reviews read to their end");
+
+    // The next run reads on, an hour later, the ninety days still counted from the first.
+    host.now = NOW + 3600;
+    host.asked.clear();
+    host.log.clear();
+    let next = host.refresh::<GitHub>("en");
+    let closures: Vec<String> = host.asked.iter().filter(|r| r.url.contains("is%3Aclosed")).map(|r| url::query_value(&r.url, "q").unwrap()).collect();
+    assert_eq!(closures, [format!("is:closed is:issue involves:@me archived:false updated:2026-08-24..{}", crate::up_to(oldest))], "only the issues, on from where it stopped");
+    for set_id in ["assigned", "reviews", "authored", "mentioned"] {
+        let done = item(&next, set_id, "7000012");
+        assert_eq!((done["state"].as_str(), done["why"].as_str()), (Some("done"), Some("assigned")), "{set_id}: told it closed");
+        assert_eq!(set(&next, set_id)["whole"], true, "{set_id}: whole once all that closed is read");
+    }
+    assert_eq!(ids(&next, "assigned").iter().filter(|id| id.starts_with("71")).count(), 51, "the 50 left, and the one at the cut read again");
+    let kept = memo(&host);
+    assert_eq!((kept["d"].as_u64(), kept.get("s"), kept.get("k")), (Some(1), None, None), "{kept}");
+    // Then nothing of it is asked again.
+    host.asked.clear();
+    let again = host.refresh::<GitHub>("en");
+    assert!(!host.asked.iter().any(|r| r.url.contains("is%3Aclosed")));
+    assert_eq!(set(&again, "assigned")["whole"], true);
 }
 
 // ---------------------------------------------------------------- let go only on evidence

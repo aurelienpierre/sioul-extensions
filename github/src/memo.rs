@@ -17,6 +17,10 @@
 //!   closures are searched from), `w`, the time before which GitHub asked
 //!   not to be called again, and `d`, 1 once a first run's search of what
 //!   closed in ninety days was read;
+//! - while that search is read over several runs (three pages a search a
+//!   run), `s`, when it began (its ninety days are counted from then), and
+//!   `k`, where each of its three searches reads on: 0 from the newest, -1
+//!   read to its end, else from that instant back (the oldest change read);
 //! - `l`, each set's items handed open last time, by GitHub's number, so
 //!   that one no longer listed is asked for (closed, it is handed closed);
 //! - `i`, one entry for each of those: `[number, "owner/repo", issue number,
@@ -40,6 +44,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The memo's form.
 pub const FORM: u32 = 2;
+/// A search of a first run's read of what closed, read to its end (`Memo::k`).
+pub const SWEPT: i64 = -1;
+/// The searches of that read.
+pub const SWEEPS: usize = 3;
 /// What the memo may weigh, escaped: three quarters of Sioul's bound (65,536).
 pub const BUDGET: usize = 48 * 1024;
 /// The most people whose profile's day is kept.
@@ -63,6 +71,11 @@ pub struct Memo {
     pub w: i64,
     /// A first run's search of what closed was read.
     pub d: bool,
+    /// While it is not: when it began, and where each of its searches reads
+    /// on ([`SWEPT`] read to its end, 0 from the newest, else from that
+    /// instant back).
+    pub s: i64,
+    pub k: Vec<i64>,
     /// Each set's ids handed open last time.
     pub l: BTreeMap<String, Vec<String>>,
     /// Where each of them is.
@@ -92,6 +105,10 @@ struct Wire {
     w: i64,
     #[serde(default, skip_serializing_if = "none")]
     d: u8,
+    #[serde(default, skip_serializing_if = "zero")]
+    s: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    k: Vec<i64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     l: BTreeMap<String, Vec<u64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -129,7 +146,16 @@ impl Memo {
                 }
             }
         }
-        Self { a: wire.a, f: wire.f, w: wire.w, d: wire.d == 1, l, i, p }
+        let d = wire.d == 1;
+        // Where the read of what closed goes on, read as any answer is: three places at most, each 0, -1 or an instant.
+        let (s, k) = if d || wire.s <= 0 {
+            (0, Vec::new())
+        } else {
+            let mut k: Vec<i64> = wire.k.into_iter().take(SWEEPS).map(|at| if at < SWEPT { 0 } else { at }).collect();
+            k.resize(SWEEPS, 0);
+            (wire.s, k)
+        };
+        Self { a: wire.a, f: wire.f, w: wire.w, d, s, k, l, i, p }
     }
 
     fn wire(&self) -> Wire {
@@ -142,7 +168,7 @@ impl Memo {
                 p.entry(day.to_string()).or_default().push(person);
             }
         }
-        Wire { v: FORM, a: self.a, f: self.f, w: self.w, d: u8::from(self.d), l, i, p }
+        Wire { v: FORM, a: self.a, f: self.f, w: self.w, d: u8::from(self.d), s: self.s, k: self.k.clone(), l, i, p }
     }
 
     /// Only the items a set names; the profiles read most recently, within their bound.
@@ -194,7 +220,7 @@ impl Memo {
                 continue;
             }
             let Some(largest) = self.l.iter().max_by_key(|(_, ids)| ids.len()).map(|(set, _)| set.clone()) else {
-                return serde_json::to_string(&Wire { v: FORM, a: self.a, f: self.f, w: self.w, d: u8::from(self.d), ..Wire::default() }).unwrap_or_default();
+                return serde_json::to_string(&Wire { v: FORM, a: self.a, f: self.f, w: self.w, d: u8::from(self.d), s: self.s, k: self.k.clone(), ..Wire::default() }).unwrap_or_default();
             };
             while excess > 0 {
                 let Some(id) = self.l.get_mut(&largest).and_then(Vec::pop) else { break };
