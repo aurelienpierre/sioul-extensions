@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The extension against a stand-in Pennylane, never the real one: answers
+//! written from the shapes of Pennylane's v2 company API reference (read 14
+//! December 2026), with an invented company ("Exemple SARL", id 501), an
+//! invented firm's second company (502), invented customers ("Marie
+//! Exemple", 7; "Jean Exemple", 8), invented invoices (1001 numbered and
+//! late, 1002 a draft, 1003 paid, 1004 a credit note), an invented token.
+//! Nothing here is real but Pennylane's API address. The stand-in host
+//! answers only the hosts the extension names (`HOSTS`), as Sioul does.
+
+use crate::{HOSTS, Pennylane};
+use serde_json::{Value, json};
+use sioul_extension::standin::StandIn;
+use sioul_extension::{Answer, Request, run, url};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// 2026-12-14T10:00:00Z.
+const NOW: i64 = 1_797_242_400;
+const TOKEN: &str = "tok-invented-0000000000000000000000";
+
+/// A stand-in of Pennylane's API: its lists paged `per_page` at a time,
+/// cursors the next item's place; what a path answers instead (a status, a
+/// body, headers); every request seen.
+#[derive(Default)]
+struct Fake {
+    me: Value,
+    companies: Vec<Value>,
+    customers: Vec<Value>,
+    invoices: Vec<Value>,
+    customer_changes: Vec<Value>,
+    invoice_changes: Vec<Value>,
+    per_page: usize,
+    /// A path's own answer, its status, body and headers, by the path's beginning.
+    instead: Vec<(String, u16, String, Vec<(String, String)>)>,
+    /// Lines left out of the lists (`include=invoice_lines` not answered), given by their own path.
+    lines_apart: bool,
+    seen: Vec<Request>,
+}
+
+fn invoice(id: u64, changes: Value) -> Value {
+    let mut one = json!({
+        "id": id, "invoice_number": format!("F-2026-{id:04}"), "label": "Massages", "draft": false, "status": "late",
+        "date": "2026-11-20", "deadline": "2026-12-20", "currency": "EUR",
+        "amount": "120.00", "currency_amount": "120.00", "currency_amount_before_tax": "100.00", "currency_tax": "20.00", "remaining_amount_with_tax": "120.00", "paid": false,
+        "customer": { "id": 7, "url": "https://app.pennylane.com/api/external/v2/customers/7" },
+        "public_file_url": format!("https://app.pennylane.com/public/invoice/pdf?token=invented-{id}"), "filename": format!("F-2026-{id:04}.pdf"),
+        "updated_at": "2026-11-20T10:00:00Z",
+        "invoice_lines": [{ "label": "Massage", "quantity": "2", "unit": "hour", "raw_currency_unit_price": "50.000000", "vat_rate": "FR_200", "currency_amount_before_tax": "100.00" }]
+    });
+    for (key, value) in changes.as_object().unwrap() {
+        one[key] = value.clone();
+    }
+    one
+}
+
+impl Fake {
+    fn company() -> Fake {
+        Fake {
+            me: json!({ "user": { "id": 1 }, "company": { "id": 501, "name": "Exemple SARL" }, "scopes": ["customer_invoices:readonly", "customers:readonly"] }),
+            customers: vec![
+                json!({ "id": 7, "customer_type": "individual", "first_name": "Marie", "last_name": "Exemple", "emails": ["marie@example.org"], "phone": "+33 1 23 45 67 89", "billing_address": { "address": "1 rue de l'Exemple", "postal_code": "75001", "city": "Paris", "country_alpha2": "FR" } }),
+                json!({ "id": 8, "customer_type": "company", "name": "Jean Exemple SAS", "emails": ["jean@example.org"], "vat_number": "FR00123456789", "reg_no": "123456789" }),
+            ],
+            invoices: vec![
+                invoice(1001, json!({})),
+                invoice(1002, json!({ "draft": true, "status": "draft", "invoice_number": "" })),
+                invoice(1003, json!({ "status": "paid", "paid": true, "remaining_amount_with_tax": "0.00", "customer": { "id": 8 } })),
+                invoice(1004, json!({ "status": "credit_note", "credited_invoice": { "id": 1003 }, "customer": { "id": 8 } })),
+            ],
+            per_page: 100,
+            ..Fake::default()
+        }
+    }
+
+    fn list(&self, items: &[Value], url_: &str) -> Value {
+        let at: usize = url::query_value(url_, "cursor").and_then(|c| c.parse().ok()).unwrap_or(0);
+        let end = (at + self.per_page).min(items.len());
+        let more = end < items.len();
+        json!({ "items": items[at.min(items.len())..end], "has_more": more, "next_cursor": if more { Value::String(end.to_string()) } else { Value::Null } })
+    }
+
+    fn answer(&mut self, request: &Request) -> Answer {
+        self.seen.push(request.clone());
+        let path = request.url.strip_prefix(crate::API).unwrap_or(&request.url).to_string();
+        let bare = path.split('?').next().unwrap_or("").to_string();
+        if let Some((_, status, body, headers)) = self.instead.iter().find(|(p, ..)| path.starts_with(p.as_str())) {
+            return Answer { status: *status, headers: headers.clone(), body: body.clone() };
+        }
+        let ok = |value: Value| Answer::new(200, value.to_string());
+        let filtered = |items: &[Value]| -> Vec<Value> {
+            let Some(filter) = url::query_value(&request.url, "filter").and_then(|f| serde_json::from_str::<Value>(&f).ok()) else { return items.to_vec() };
+            let rule = &filter[0];
+            match rule["operator"].as_str() {
+                Some("in") => items.iter().filter(|i| rule["value"].as_array().is_some_and(|ids| ids.contains(&i["id"]))).cloned().collect(),
+                Some("gteq") => items.iter().filter(|i| i[rule["field"].as_str().unwrap_or("")].as_str().unwrap_or("") >= rule["value"].as_str().unwrap_or("")).cloned().collect(),
+                _ => items.to_vec(),
+            }
+        };
+        match bare.as_str() {
+            "/me" => ok(self.me.clone()),
+            "/companies" if self.companies.is_empty() => Answer::new(403, r#"{"error":"Forbidden"}"#),
+            "/companies" => ok(json!({ "items": self.companies, "has_more": false, "next_cursor": null })),
+            "/customers" => {
+                let items = filtered(&self.customers);
+                ok(self.list(&items, &request.url))
+            }
+            "/customer_invoices" => {
+                let mut items = filtered(&self.invoices);
+                if self.lines_apart {
+                    for item in &mut items {
+                        item["invoice_lines"] = json!({ "url": format!("{}/customer_invoices/{}/invoice_lines", crate::API, item["id"]) });
+                    }
+                }
+                ok(self.list(&items, &request.url))
+            }
+            "/changelogs/customers" => ok(json!({ "items": self.customer_changes, "has_more": false, "next_cursor": null })),
+            "/changelogs/customer_invoices" => ok(json!({ "items": self.invoice_changes, "has_more": false, "next_cursor": null })),
+            path if path.ends_with("/invoice_lines") => ok(json!({ "items": [{ "label": "Massage apart", "quantity": "1", "raw_currency_unit_price": "100.00", "vat_rate": "FR_200" }], "has_more": false })),
+            path if path.ends_with("/matched_transactions") => ok(json!({ "items": [{ "id": 9, "date": "2026-11-25", "label": "a bank's own words", "amount": "120.00" }], "has_more": false })),
+            _ => Answer::new(404, r#"{"error":"Not found"}"#),
+        }
+    }
+}
+
+/// A stand-in host before the fake Pennylane, its hosts the extension's own.
+fn host(fake: &Rc<RefCell<Fake>>) -> StandIn {
+    let mut host = StandIn::new(NOW);
+    host.hosts = HOSTS.iter().map(|h| h.to_string()).collect();
+    let fake = fake.clone();
+    host.web = Box::new(move |request| fake.borrow_mut().answer(request));
+    host
+}
+
+fn signed_in(fake: &Rc<RefCell<Fake>>, company: &str) -> StandIn {
+    let mut host = host(fake);
+    host.secret = Some(if company.is_empty() { json!({ "t": TOKEN }) } else { json!({ "t": TOKEN, "c": company }) }.to_string());
+    host
+}
+
+/// What the keyring keeps, read.
+fn kept(host: &StandIn) -> Value {
+    serde_json::from_str(host.secret.as_deref().unwrap_or("null")).unwrap()
+}
+
+fn refresh(host: &mut StandIn, memo: Option<&str>, wanted: &[&str]) -> Value {
+    let call = json!({ "interface": 1, "call": "refresh", "lang": "en", "memo": memo, "brought": [], "wanted_files": wanted });
+    serde_json::from_str(&run::<Pennylane>(host, call.to_string().as_bytes())).unwrap()
+}
+
+/// A company's own token: checked, kept, never logged.
+#[test]
+fn a_company_s_token_signs_in() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    let mut host = host(&fake);
+    let reply = host.sign_in_with::<Pennylane>("en", None, &[("token", TOKEN)]);
+    assert_eq!(reply, json!({ "signed_in": true }));
+    assert_eq!(kept(&host), json!({ "t": TOKEN }));
+    assert!(!host.log_shows(TOKEN));
+    let asked = &fake.borrow().seen;
+    assert!(asked.iter().all(|r| r.method == "GET"), "read only: GET alone");
+    assert!(asked[0].headers.iter().any(|(n, v)| n == "Authorization" && v == &format!("Bearer {TOKEN}")));
+}
+
+/// A token that does not read invoices or customers, or one refused, is said precisely.
+#[test]
+fn a_missing_scope_or_a_refused_token_is_said() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().me["scopes"] = json!(["customers:readonly"]);
+    let reply = host(&fake).sign_in_with::<Pennylane>("en", None, &[("token", TOKEN)]);
+    assert_eq!(reply["problem"]["kind"], "refused");
+    assert!(reply["problem"]["detail"].as_str().unwrap().contains("customer_invoices"), "{reply}");
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().instead.push(("/me".into(), 401, r#"{"error":"Unauthorized"}"#.into(), Vec::new()));
+    let reply = host(&fake).sign_in_with::<Pennylane>("en", None, &[("token", TOKEN)]);
+    assert_eq!(reply["problem"]["kind"], "sign-in");
+    let reply = host(&fake).sign_in_with::<Pennylane>("en", None, &[]);
+    assert!(reply["problem"]["detail"].as_str().unwrap().contains("no token"), "{reply}");
+}
+
+/// A firm's token reaches several companies: which one is asked, then sent with every request.
+#[test]
+fn a_firm_s_token_asks_which_company() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    {
+        let mut f = fake.borrow_mut();
+        f.me["company"] = Value::Null;
+        f.companies = vec![json!({ "id": 501, "name": "Exemple SARL" }), json!({ "id": 502, "name": "Autre Exemple" })];
+    }
+    let mut host = host(&fake);
+    let reply = host.sign_in_with::<Pennylane>("fr", None, &[("token", TOKEN)]);
+    assert_eq!(reply, json!({ "choose": [{ "id": "501", "name": "Exemple SARL" }, { "id": "502", "name": "Autre Exemple" }] }));
+    // Chosen: the token kept when the choice was asked, the company with it.
+    let chosen: Value = serde_json::from_str(&run::<Pennylane>(&mut host, br#"{"interface":1,"call":"sign-in","lang":"fr","choice":"502"}"#)).unwrap();
+    assert_eq!(chosen, json!({ "signed_in": true }));
+    assert_eq!(kept(&host), json!({ "t": TOKEN, "c": "502" }));
+    let reply = refresh(&mut host, None, &[]);
+    assert!(reply["problem"].is_null(), "{reply}");
+    assert!(fake.borrow().seen.iter().rev().take(3).all(|r| r.headers.iter().any(|(n, v)| n == "X-Company-Id" && v == "502")), "every request names the company");
+}
+
+/// The first read is whole: every customer as a client, every invoice since
+/// 1 January of last year with its lines, a draft without its file, a paid
+/// one with the days its payments were matched, and the set said whole.
+#[test]
+fn a_first_read_is_whole() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    let mut host = signed_in(&fake, "");
+    let reply = refresh(&mut host, None, &[]);
+    assert!(reply["problem"].is_null() && reply.get("more").is_none(), "{reply}");
+    let customers = &reply["contacts"][0];
+    assert_eq!((customers["id"].as_str(), customers["clients"].as_bool()), (Some("customers"), Some(true)));
+    assert_eq!(customers["people"].as_array().unwrap().len(), 2);
+    assert_eq!(customers["people"][0]["addresses"][0]["postcode"], "75001");
+    assert_eq!(customers["people"][1]["ids"], json!([{ "kind": "vat", "value": "FR00123456789" }, { "kind": "siren", "value": "123456789" }]));
+    let set = &reply["invoices"];
+    assert_eq!((set["whole"].as_bool(), set["customers"].as_str()), (Some(true), Some("customers")));
+    assert_eq!(set["period"], json!({ "from": "2025-01-01", "until": "2026-12-14" }));
+    assert_eq!(set["listed"], json!(["1001", "1002", "1003", "1004"]));
+    let items = set["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!((items[0]["number"].as_str(), items[0]["state"].as_str(), items[0]["total"].as_str()), (Some("F-2026-1001"), Some("late"), Some("120.00")));
+    assert_eq!(items[0]["lines"][0]["unit_price"], "50.000000");
+    assert!(items[0]["file"]["url"].as_str().unwrap().starts_with("https://app.pennylane.com/"));
+    assert!(items[1]["draft"].as_bool().unwrap() && items[1].get("file").is_none() && items[1].get("number").is_none(), "a draft: no number, no file");
+    assert_eq!(items[2]["paid_on"], json!(["2026-11-25"]), "the days of the payments, never their labels");
+    assert!(!reply.to_string().contains("a bank's own words"));
+    assert_eq!((items[3]["kind"].as_str(), items[3]["credits"].as_str()), (Some("credit-note"), Some("1003")));
+    let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
+    assert_eq!((memo["customers_at"].as_str(), memo["invoices_at"].as_str()), (Some("2026-12-14T10:00:00Z"), Some("2026-12-14T10:00:00Z")));
+    assert!(fake.borrow().seen.iter().any(|r| r.url.contains("include=invoice_lines")));
+    assert!(fake.borrow().seen.iter().all(|r| r.method == "GET"));
+}
+
+/// A whole read of more than a refresh reads, page by page across refreshes:
+/// `more` until the last page, the ids listed across them, said whole once.
+#[test]
+fn a_long_whole_read_pages_across_refreshes() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    {
+        let mut f = fake.borrow_mut();
+        f.per_page = 1;
+        f.customers = (1..=18).map(|n| json!({ "id": 100 + n, "name": format!("Customer {n}") })).collect();
+    }
+    let mut host = signed_in(&fake, "");
+    let first = refresh(&mut host, None, &[]);
+    assert_eq!(first["more"], true, "ten pages a refresh: {first}");
+    assert_eq!(first["contacts"][0]["people"].as_array().unwrap().len(), 10);
+    assert!(first.get("invoices").is_none(), "no invoice yet");
+    // Eight pages of customers left, then two of invoices: the ten pages of this refresh.
+    let second = refresh(&mut host, first["memo"].as_str(), &[]);
+    assert_eq!(second["more"], true, "{second}");
+    assert_eq!(second["contacts"][0]["people"].as_array().unwrap().len(), 8);
+    assert_eq!(second["invoices"]["items"].as_array().unwrap().len(), 2, "the invoices begun in the same refresh");
+    assert!(second["invoices"].get("whole").is_none(), "not whole before its last page");
+    let third = refresh(&mut host, second["memo"].as_str(), &[]);
+    assert!(third.get("more").is_none(), "{third}");
+    assert_eq!(third["invoices"]["whole"], true);
+    assert_eq!(third["invoices"]["listed"], json!(["1001", "1002", "1003", "1004"]), "every id of the read, across its refreshes");
+}
+
+/// After a whole read, what changed alone: a customer and an invoice read
+/// again by their ids, an invoice deleted handed on as gone, the logs' place moved.
+#[test]
+fn later_reads_take_what_changed() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    let mut host = signed_in(&fake, "");
+    let first = refresh(&mut host, None, &[]);
+    {
+        let mut f = fake.borrow_mut();
+        f.customer_changes = vec![json!({ "id": 7, "operation": "update", "processed_at": "2026-12-14T11:00:00Z" })];
+        f.invoice_changes = vec![json!({ "id": 1001, "operation": "update", "processed_at": "2026-12-14T11:05:00Z" }), json!({ "id": 1002, "operation": "delete", "processed_at": "2026-12-14T11:06:00Z" })];
+        f.invoices[0]["status"] = json!("paid");
+        f.seen.clear();
+    }
+    host.now = NOW + 3 * 3600;
+    let later = refresh(&mut host, first["memo"].as_str(), &[]);
+    assert!(later["problem"].is_null(), "{later}");
+    assert_eq!(later["contacts"][0]["people"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(), ["7"]);
+    let set = &later["invoices"];
+    assert_eq!(set["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect::<Vec<_>>(), ["1001"]);
+    assert_eq!(set["items"][0]["state"], "paid");
+    assert_eq!(set["gone"], json!(["1002"]));
+    assert!(set.get("whole").is_none(), "a change log's read is never whole");
+    let seen = &fake.borrow().seen;
+    assert!(seen.iter().any(|r| r.url.contains("/changelogs/customer_invoices?") && r.url.contains("start_date=2026-12-14T10%3A00%3A00Z")), "from where the whole read began");
+    let memo: Value = serde_json::from_str(later["memo"].as_str().unwrap()).unwrap();
+    assert_eq!((memo["customers_at"].as_str(), memo["invoices_at"].as_str()), (Some("2026-12-14T11:00:00Z"), Some("2026-12-14T11:06:00Z")));
+}
+
+/// A change log that no longer reaches back so far (422): a whole read at once.
+#[test]
+fn a_change_log_that_forgot_starts_a_whole_read() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    let mut host = signed_in(&fake, "");
+    let first = refresh(&mut host, None, &[]);
+    fake.borrow_mut().instead.push(("/changelogs/".into(), 422, r#"{"error":"start_date is too old"}"#.into(), Vec::new()));
+    host.now = NOW + 3 * 3600;
+    let later = refresh(&mut host, first["memo"].as_str(), &[]);
+    assert!(later["problem"].is_null(), "{later}");
+    assert_eq!(later["invoices"]["whole"], true, "read whole again: {later}");
+    // And four weeks after the last whole read, one again, whatever the logs say.
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    let mut host = signed_in(&fake, "");
+    let first = refresh(&mut host, None, &[]);
+    host.now = NOW + 28 * 86_400;
+    assert_eq!(refresh(&mut host, first["memo"].as_str(), &[])["invoices"]["whole"], true);
+}
+
+/// Pennylane asks to wait (429): what was read is handed, the wait kept, nothing asked before it ends.
+#[test]
+fn a_rate_limit_ends_the_refresh_cleanly() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().instead.push(("/customer_invoices".into(), 429, r#"{"error":"Too many requests"}"#.into(), vec![("retry-after".into(), "30".into())]));
+    let mut host = signed_in(&fake, "");
+    let reply = refresh(&mut host, None, &[]);
+    assert!(reply["problem"].is_null(), "no problem: {reply}");
+    assert_eq!(reply["contacts"][0]["people"].as_array().unwrap().len(), 2, "the customers read are handed");
+    let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
+    assert_eq!(memo["wait_until"], NOW + 30);
+    let asked = fake.borrow().seen.len();
+    host.now = NOW + 10;
+    let waiting = refresh(&mut host, reply["memo"].as_str(), &[]);
+    assert_eq!(fake.borrow().seen.len(), asked, "nothing asked while it waits");
+    assert!(waiting.get("memo").is_none(), "the memo kept as it was");
+    fake.borrow_mut().instead.clear();
+    host.now = NOW + 40;
+    let after = refresh(&mut host, reply["memo"].as_str(), &[]);
+    assert_eq!(after["invoices"]["whole"], true, "the whole read goes on from where it stopped: {after}");
+}
+
+/// The files Sioul wants again: their invoices read first, for fresh links.
+#[test]
+fn the_files_wanted_are_asked_again() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    let mut host = signed_in(&fake, "");
+    let first = refresh(&mut host, None, &[]);
+    fake.borrow_mut().seen.clear();
+    host.now = NOW + 3 * 3600;
+    let later = refresh(&mut host, first["memo"].as_str(), &["1003"]);
+    let seen = &fake.borrow().seen;
+    let filter = url::query_value(&seen[0].url, "filter").unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&filter).unwrap(), json!([{ "field": "id", "operator": "in", "value": [1003] }]));
+    assert!(later["invoices"]["items"][0]["file"]["url"].as_str().unwrap().contains("invented-1003"));
+}
+
+/// Lines the list did not hold are read one invoice at a time.
+#[test]
+fn lines_apart_are_read_apart() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().lines_apart = true;
+    let mut host = signed_in(&fake, "");
+    let reply = refresh(&mut host, None, &[]);
+    assert_eq!(reply["invoices"]["items"][0]["lines"][0]["label"], "Massage apart");
+    assert!(fake.borrow().seen.iter().any(|r| r.url.ends_with("/customer_invoices/1001/invoice_lines?limit=100")));
+}
+
+/// Without a sign-in kept here, or a token refused at a refresh: a sign-in problem, the memo kept.
+#[test]
+fn a_refresh_without_a_good_token_asks_for_a_sign_in() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    let reply = refresh(&mut host(&fake), None, &[]);
+    assert_eq!(reply["problem"]["kind"], "sign-in");
+    fake.borrow_mut().instead.push(("/customers".into(), 401, "{}".into(), Vec::new()));
+    let reply = refresh(&mut signed_in(&fake, ""), None, &[]);
+    assert_eq!(reply["problem"]["kind"], "sign-in");
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().instead.push(("/customers".into(), 403, r#"{"error":"Missing scope customers:readonly"}"#.into(), Vec::new()));
+    let reply = refresh(&mut signed_in(&fake, ""), None, &[]);
+    assert_eq!(reply["problem"]["kind"], "refused");
+    assert!(reply["problem"]["detail"].as_str().unwrap().contains("Missing scope"), "{reply}");
+}

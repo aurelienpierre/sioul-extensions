@@ -102,7 +102,7 @@ pub fn set(appointments: &[Appointment]) -> (ContactSet, Vec<String>) {
         people.sort_by(|a, b| a.0.id.cmp(&b.0.id));
     }
     log.push(format!("{} client(s) handed back as contacts", people.len()));
-    (ContactSet { id: SET_ID.into(), name: SET_NAME.into(), people: people.into_iter().map(|(person, _)| person).collect() }, log)
+    (ContactSet { id: SET_ID.into(), name: SET_NAME.into(), people: people.into_iter().map(|(person, _)| person).collect(), ..ContactSet::default() }, log)
 }
 
 #[cfg(test)]
