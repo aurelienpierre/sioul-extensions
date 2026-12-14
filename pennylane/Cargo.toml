@@ -1,0 +1,20 @@
+[package]
+name = "pennylane"
+description = "A Pennylane company's customer invoices and customers, read-only, for Sioul: unofficial, not the vendor's."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+# The tests against a stand-in Pennylane run as the crate's own (`src/lib.rs`,
+# `mod recorded`), with invented companies, customers, invoices and tokens (`tests/recorded.rs`).
+autotests = false
+
+[lib]
+# The cdylib is the extension's file (wasm32-unknown-unknown); the rlib, its tests on a computer.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sioul-extension = { path = "../sioul-extension" }
+serde.workspace = true
+serde_json.workspace = true

@@ -197,6 +197,12 @@ pub struct Call {
     /// extension spaces out with its memo would come at every refresh there.
     #[serde(skip)]
     pub keeps_memo: bool,
+    /// On a `refresh` call: the service's ids of the invoices whose files
+    /// Sioul could not fetch or keep at an earlier refresh (200 at most), so
+    /// that the extension hands fresh addresses for them; empty when there are
+    /// none, and from a Sioul before 14 December 2026, which sends no such key.
+    #[serde(default)]
+    pub wanted_files: Vec<String>,
 }
 
 impl Call {
@@ -226,6 +232,10 @@ pub struct Credentials {
     /// masked in Sioul's form, hidden from the log like every value.
     #[serde(default, rename = "web-address")]
     pub web_address: Option<String>,
+    /// An access token the person made on the service's own site and pasted
+    /// (masked in Sioul's form, hidden from the log like every value).
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 /// One thing the person may choose before a sign-in (a platform, a school).
@@ -360,6 +370,11 @@ pub struct ContactSet {
     pub name: String,
     /// Each person once ([`MOST_PEOPLE`] at most): an id twice is refused.
     pub people: Vec<Contact>,
+    /// The people of this set are the clients of the person signed in (a
+    /// business's customers): Sioul makes them clients unless the person takes
+    /// the set back. Left out of the JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clients: bool,
 }
 
 /// A person of a set of contacts. Only `id` and `name` are required; every
@@ -399,6 +414,186 @@ pub struct Contact {
     /// card that has none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Postal addresses, the billing one first ([`MOST_ADDRESSES`] at most):
+    /// they fill a client's billing address where the person wrote none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<PostalAddress>,
+    /// Identifiers ([`MOST_IDS`] at most): a SIREN, a VAT number, filling a
+    /// client's billing identity where it is empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<PersonId>,
+}
+
+/// The most postal addresses, lines of an address and identifiers a person holds.
+pub const MOST_ADDRESSES: usize = 4;
+pub const MOST_ADDRESS_LINES: usize = 4;
+pub const MOST_IDS: usize = 8;
+
+/// A postal address of a person: its lines, postcode, city, and country
+/// (ISO 3166-1 alpha-2), each left out of the JSON when empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct PostalAddress {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub postcode: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub city: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub country: String,
+}
+
+/// An identifier of a person or a business: its kind (`siren`, `siret`,
+/// `vat`, `registration`, `other`) and its value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct PersonId {
+    pub kind: String,
+    pub value: String,
+}
+
+/// The most invoices a reply hands, lines an invoice holds, payment days, and
+/// ids a set lists or says gone. Past one, Sioul refuses the whole reply.
+pub const MOST_INVOICES: usize = 2_000;
+pub const MOST_INVOICE_LINES: usize = 200;
+pub const MOST_PAID_ON: usize = 32;
+pub const MOST_LISTED: usize = 20_000;
+/// The most characters of the address of an invoice's file.
+pub const MOST_FILE_ADDRESS: usize = 2_048;
+
+/// The invoices a refresh hands back (one set): Sioul keeps them as
+/// external invoices, read only, in Budgets ▸ Invoices, never numbered nor
+/// counted by it (Sioul's `docs/extensions.md`, "What it hands back: invoices").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct InvoiceSet {
+    /// As an agenda's: lower-case letters, digits and `-`, 48 at most; stable.
+    pub id: String,
+    pub name: String,
+    /// The id of the set of contacts its customers are people of.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub customers: String,
+    /// The days read, from and until (both included), `2026-12-14`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub period: Option<Days>,
+    /// Every invoice the service holds in `period` is in `items` or `listed`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
+    /// With `whole`, when a read paged over several refreshes: every id the service holds in `period`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub listed: Vec<String>,
+    pub items: Vec<Invoice>,
+    /// The ids the service says it deleted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<String>,
+}
+
+/// Days read, both included (`YYYY-MM-DD`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct Days {
+    pub from: String,
+    pub until: String,
+}
+
+/// An invoice issued at a service. Every amount is a decimal string as the
+/// service writes it (`-`, digits, a `.` and at most six digits), never a
+/// float; every day `YYYY-MM-DD`; an empty field is left out of the JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct Invoice {
+    /// The service's own stable id.
+    pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub number: String,
+    /// `invoice` or `credit-note`.
+    pub kind: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub state: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub date: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub due: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub service_from: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub service_to: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub currency: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub total: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub before_tax: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tax: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub left: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paid: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paid_on: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// The id of the customer, a person of the set `InvoiceSet::customers`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub customer: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub customer_name: String,
+    /// The id of the invoice a credit note answers.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub credits: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub external_reference: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub purchase_order: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub e_invoicing: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub factur_x: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<InvoiceLine>,
+    /// Where Sioul's host fetches its PDF: `https`, on a host the manifest names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<InvoiceFile>,
+    /// Its last change at the service, RFC 3339.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub updated: String,
+}
+
+/// A line of an invoice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct InvoiceLine {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub quantity: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unit: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unit_price: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub vat: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub amount: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub discount: String,
+}
+
+/// An invoice's file: where Sioul's host fetches it, and its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct InvoiceFile {
+    pub url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+/// Whether `text` is an amount as Sioul reads one: an optional `-`, 1 to 15
+/// digits, and an optional `.` with 1 to 6 digits.
+pub fn decimal(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let (whole, part) = digits.split_once('.').map_or((digits, None), |(w, p)| (w, Some(p)));
+    let all = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    all(whole) && whole.len() <= 15 && part.is_none_or(|p| all(p) && p.len() <= 6)
 }
 
 /// A mark that turns a line around (U+202E and its kin), which Sioul takes out.
@@ -446,6 +641,19 @@ impl Contact {
             emails: values(self.emails),
             org: cut(&self.org, MOST_TEXT, false),
             note: cut(&self.note, MOST_NOTE, true),
+            addresses: self
+                .addresses
+                .into_iter()
+                .map(|a| PostalAddress {
+                    lines: a.lines.iter().map(|l| cut(l, MOST_TEXT, false)).filter(|l| !l.is_empty()).take(MOST_ADDRESS_LINES).collect(),
+                    postcode: cut(&a.postcode, MOST_TEXT, false),
+                    city: cut(&a.city, MOST_TEXT, false),
+                    country: Some(cleaned(&a.country, false).to_ascii_uppercase()).filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase())).unwrap_or_default(),
+                })
+                .filter(|a| *a != PostalAddress::default())
+                .take(MOST_ADDRESSES)
+                .collect(),
+            ids: self.ids.into_iter().map(|i| PersonId { kind: cleaned(&i.kind, false), value: cleaned(&i.value, false) }).filter(|i| !i.value.is_empty() && i.value.chars().count() <= MOST_TEXT).take(MOST_IDS).collect(),
         })
     }
 }
@@ -460,6 +668,12 @@ pub struct RefreshReply {
     /// [`MOST_SETS`] at most.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub contacts: Vec<ContactSet>,
+    /// Only for an extension whose manifest says it brings `invoices`: one set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invoices: Option<InvoiceSet>,
+    /// More to hand now: Sioul calls `refresh` again a minute later, twenty times in a row at most.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
     pub problem: Option<Problem>,
 }
 
@@ -714,9 +928,11 @@ mod tests {
             emails: vec!["marie@example.org".into()],
             org: "Exemple SARL".into(),
             note: "Prefers mornings.".into(),
+            addresses: Vec::new(),
+            ids: Vec::new(),
         };
         let jean = Contact { id: "client-42".into(), name: "Jean Exemple".into(), ..Contact::default() };
-        let reply = RefreshReply { contacts: vec![ContactSet { id: "clients".into(), name: "Clients".into(), people: vec![marie, jean] }], ..RefreshReply::default() };
+        let reply = RefreshReply { contacts: vec![ContactSet { id: "clients".into(), name: "Clients".into(), people: vec![marie, jean], ..ContactSet::default() }], ..RefreshReply::default() };
         assert_eq!(
             serde_json::to_value(&reply).unwrap(),
             json!({
@@ -744,7 +960,7 @@ mod tests {
             })
         );
         // A set with nobody yet is still a set; no set at all is no key.
-        let empty = RefreshReply { contacts: vec![ContactSet { id: "clients".into(), name: "Clients".into(), people: Vec::new() }], ..RefreshReply::default() };
+        let empty = RefreshReply { contacts: vec![ContactSet { id: "clients".into(), name: "Clients".into(), people: Vec::new(), ..ContactSet::default() }], ..RefreshReply::default() };
         assert_eq!(serde_json::to_value(&empty).unwrap()["contacts"], json!([{ "id": "clients", "name": "Clients", "people": [] }]));
         assert_eq!(serde_json::to_value(RefreshReply::default()).unwrap(), json!({ "agendas": [], "problem": null }));
         assert_eq!(serde_json::to_value(RefreshReply::problem(ProblemKind::SignIn, "x")).unwrap().get("contacts"), None);
@@ -762,6 +978,8 @@ mod tests {
             emails: vec!["m".repeat(MOST_TEXT + 1), "marie@example.org\r\n".into()],
             org: String::new(),
             note: format!("Line one\r\nLine two\n{}", "n".repeat(MOST_NOTE)),
+            addresses: vec![PostalAddress { lines: vec!["1 rue de l\u{2019}Exemple\u{7}".into(), String::new()], postcode: "75001".into(), city: "Paris".into(), country: "fr".into() }, PostalAddress::default()],
+            ids: vec![PersonId { kind: "siren".into(), value: " 123456789 ".into() }, PersonId { kind: "vat".into(), value: String::new() }],
         }
         .bounded()
         .unwrap();
@@ -773,6 +991,8 @@ mod tests {
         assert_eq!(person.phones[0], "+33123456780");
         assert_eq!(person.emails, vec!["marie@example.org".to_string()], "an address too long is left out, never cut into another");
         assert!(person.note.starts_with("Line one\nLine two\nn") && person.note.chars().count() == MOST_NOTE, "the note keeps its lines, cut");
+        assert_eq!(person.addresses, vec![PostalAddress { lines: vec!["1 rue de l\u{2019}Exemple".into()], postcode: "75001".into(), city: "Paris".into(), country: "FR".into() }], "cleaned, the country in capitals, an empty one left out");
+        assert_eq!(person.ids, vec![PersonId { kind: "siren".into(), value: "123456789".into() }], "an id without a value left out");
         let base = || Contact { id: "c".into(), name: "N".into(), ..Contact::default() };
         assert_eq!(Contact { id: "x".repeat(MOST_TEXT + 1), ..base() }.bounded(), None, "an id too long is never cut");
         assert_eq!(Contact { id: "x".repeat(MOST_TEXT), ..base() }.bounded().map(|c| c.id.len()), Some(MOST_TEXT));
@@ -812,5 +1032,57 @@ mod tests {
         assert_eq!(credentials.email.as_deref(), Some("a@b.org"));
         let unlinked: Call = serde_json::from_str(r#"{"interface":1,"call":"sign-in","credentials":{"web_address":"x"}}"#).unwrap();
         assert_eq!(unlinked.credentials.unwrap().web_address, None, "only the kebab key is the contract");
+    }
+
+    /// Invoices cross as Sioul's core reads them (`docs/extensions.md`, "What it hands back: invoices"):
+    /// one set, every empty field left out, `more` only when true.
+    #[test]
+    fn invoices_cross_as_the_cores_json() {
+        let invoice = Invoice {
+            id: "inv-1001".into(),
+            number: "F-2026-0042".into(),
+            kind: "invoice".into(),
+            state: "late".into(),
+            date: "2026-11-20".into(),
+            total: "120.00".into(),
+            customer: "cust-7".into(),
+            lines: vec![InvoiceLine { label: "Massage".into(), unit_price: "41.666667".into(), vat: "FR_200".into(), ..InvoiceLine::default() }],
+            file: Some(InvoiceFile { url: "https://app.example.org/f.pdf".into(), name: String::new() }),
+            ..Invoice::default()
+        };
+        let reply = RefreshReply { invoices: Some(InvoiceSet { id: "invoices".into(), name: "Invoices".into(), customers: "customers".into(), period: Some(Days { from: "2025-01-01".into(), until: "2026-12-14".into() }), whole: true, items: vec![invoice], ..InvoiceSet::default() }), more: true, ..RefreshReply::default() };
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            json!({
+                "agendas": [],
+                "invoices": {
+                    "id": "invoices", "name": "Invoices", "customers": "customers",
+                    "period": { "from": "2025-01-01", "until": "2026-12-14" }, "whole": true,
+                    "items": [{ "id": "inv-1001", "number": "F-2026-0042", "kind": "invoice", "state": "late", "date": "2026-11-20", "total": "120.00", "customer": "cust-7",
+                        "lines": [{ "label": "Massage", "unit_price": "41.666667", "vat": "FR_200" }], "file": { "url": "https://app.example.org/f.pdf" } }]
+                },
+                "more": true,
+                "problem": null
+            })
+        );
+        assert_eq!(serde_json::to_value(RefreshReply::default()).unwrap(), json!({ "agendas": [], "problem": null }), "no invoices, no more: no key");
+        let clients = ContactSet { id: "customers".into(), name: "Customers".into(), clients: true, ..ContactSet::default() };
+        assert_eq!(serde_json::to_value(&clients).unwrap()["clients"], json!(true));
+        for good in ["0", "120.00", "-12.5", "0.083333"] {
+            assert!(decimal(good), "{good}");
+        }
+        for bad in ["", "1,5", "1e3", "1.2345678", " 1"] {
+            assert!(!decimal(bad), "{bad}");
+        }
+    }
+
+    /// A refresh call may carry the files Sioul wants again, a sign-in call a token.
+    #[test]
+    fn a_call_may_carry_wanted_files_and_a_token() {
+        let call: Call = serde_json::from_str(r#"{"interface":1,"call":"refresh","wanted_files":["inv-1","inv-2"]}"#).unwrap();
+        assert_eq!(call.wanted_files, vec!["inv-1".to_string(), "inv-2".to_string()]);
+        assert!(serde_json::from_str::<Call>(r#"{"interface":1,"call":"refresh"}"#).unwrap().wanted_files.is_empty(), "a Sioul before them sends none");
+        let signing: Call = serde_json::from_str(r#"{"interface":1,"call":"sign-in","credentials":{"token":"tok-invented"}}"#).unwrap();
+        assert_eq!(signing.credentials.unwrap().token.as_deref(), Some("tok-invented"));
     }
 }

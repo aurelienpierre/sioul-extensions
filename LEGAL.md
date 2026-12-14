@@ -356,6 +356,16 @@ the project inside the lawful zone.
 
 ---
 
+## 6. A service's own public API: Pennylane
+
+Where a service publishes an API for its customers' own use, the extension uses it as its terms intend, and nothing in sections 1 to 3 is needed. The Pennylane extension (`pennylane/`) reads a company's own customer invoices and customers through Pennylane's public company API (version 2), with an API token the company's administrator makes in Pennylane's settings and can revoke there at any time:
+
+- **for the company's own internal purposes**: its own invoices kept beside its own administration, on its own devices, as Pennylane's API Contract Terms license the API ("solely for Your internal business purposes", section 3; read on 14 December 2026, "Last Updated: January, 2024");
+- **never competing with Pennylane's services** (section 3.4(o)): the extension issues, numbers, files and transmits nothing; Pennylane stays where the invoices are made, numbered and sent;
+- **keeping only what that use needs** (section 3.4(p)): the company's invoices and customers, never a customer's IBAN nor a bank line's words;
+- **read only**, by GET alone, a token made "Read only" being enough;
+- and aware that Pennylane may end an integration "with or without cause" (section 3.6): what Sioul already keeps stays the company's.
+
 ## Sources
 
 Primary and authoritative texts, by their canonical EUR-Lex, Légifrance and CURIA permalinks:
