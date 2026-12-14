@@ -188,10 +188,18 @@ pub struct Call {
     #[serde(default)]
     pub credentials: Option<Credentials>,
     /// On a `refresh` call: the memo the extension handed back with its last
-    /// reply on this device ([`RefreshReply::memo`]), as it was; none on a
-    /// first run, after Remove, or when it handed none back.
+    /// reply on this device ([`Refreshed::memo`]), as it was; none on a
+    /// first run, after Remove, when it handed none back, or from a Sioul
+    /// before 3 December 2026, which keeps no memo: an extension assumes none
+    /// at any time.
     #[serde(default)]
     pub memo: Option<String>,
+    /// Whether the call carried the key `memo` at all, `null` included: a
+    /// Sioul that keeps a memo (3 December 2026 and later) always sends it; one
+    /// before sends none, and never hands a memo back, so that what an
+    /// extension spaces out with its memo would come at every refresh there.
+    #[serde(skip)]
+    pub keeps_memo: bool,
     /// On a `refresh` call: the ids of the extension's sets of tasks and
     /// sets of contacts that have a list or an address book on this device,
     /// what Sioul writes; none (an older Sioul): all of them. The extension
@@ -529,6 +537,13 @@ pub struct Refreshed {
     pub let_go: Vec<String>,
 }
 
+impl From<RefreshReply> for Refreshed {
+    /// A reply that says nothing of the memo.
+    fn from(reply: RefreshReply) -> Self {
+        Self { reply, ..Self::default() }
+    }
+}
+
 impl Serialize for Refreshed {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::Error;
@@ -576,7 +591,12 @@ pub trait Extension {
 /// what tests run on a computer. A call of another interface or of an
 /// unknown name is answered with a problem.
 pub fn run<E: Extension>(host: &mut dyn Host, call: &[u8]) -> String {
-    let reply = match serde_json::from_slice::<Call>(call) {
+    let text = call;
+    let read = serde_json::from_slice::<Call>(text).map(|mut call| {
+        call.keeps_memo = serde_json::from_slice::<Value>(text).ok().is_some_and(|all| all.get("memo").is_some());
+        call
+    });
+    let reply = match read {
         Err(e) => json!({ "problem": Problem::new(ProblemKind::Changed, format!("a call that does not read: {e}")) }),
         Ok(call) if call.interface != INTERFACE => json!({ "problem": Problem::new(ProblemKind::Changed, format!("interface {} asked, {INTERFACE} spoken", call.interface)) }),
         Ok(call) => match call.call.as_str() {
@@ -677,6 +697,46 @@ mod tests {
         }
     }
 
+    /// An extension that keeps a memo: the one handed back, one more mark.
+    struct Memo;
+
+    impl Extension for Memo {
+        fn sign_in(_: &mut dyn Host, _: &Call) -> SignInReply {
+            SignInReply::SignedIn
+        }
+
+        fn refreshed(_: &mut dyn Host, call: &Call) -> Refreshed {
+            Refreshed { memo: Some(format!("{}+", call.memo.as_deref().unwrap_or(""))), ..Refreshed::default() }
+        }
+    }
+
+    /// Says in its problem whether Sioul keeps a memo.
+    struct Keeps;
+
+    impl Extension for Keeps {
+        fn sign_in(_: &mut dyn Host, _: &Call) -> SignInReply {
+            SignInReply::SignedIn
+        }
+
+        fn refresh(_: &mut dyn Host, call: &Call) -> RefreshReply {
+            RefreshReply::problem(ProblemKind::Changed, if call.keeps_memo { "kept" } else { "none" })
+        }
+    }
+
+    #[test]
+    fn a_memo_crosses_both_ways() {
+        let mut host = standin::StandIn::new(1_795_046_400);
+        let reply: Value = serde_json::from_str(&run::<Memo>(&mut host, br#"{"interface":1,"call":"refresh"}"#)).unwrap();
+        assert_eq!((reply["memo"].as_str(), &reply["agendas"]), (Some("+"), &json!([])), "none from a Sioul that keeps none");
+        let reply: Value = serde_json::from_str(&run::<Memo>(&mut host, br#"{"interface":1,"call":"refresh","memo":"a \"b\""}"#)).unwrap();
+        assert_eq!(reply["memo"], "a \"b\"+");
+        // Whether Sioul keeps a memo at all: the key sent, null included, or not.
+        let keeps = |text: &[u8]| run::<Keeps>(&mut standin::StandIn::new(1_795_046_400), text).contains("kept");
+        assert!(keeps(br#"{"interface":1,"call":"refresh","memo":null}"#) && keeps(br#"{"interface":1,"call":"refresh","memo":"x"}"#));
+        assert!(!keeps(br#"{"interface":1,"call":"refresh"}"#), "a Sioul before 3 December 2026");
+        assert_eq!(memo_weight("a \"b\""), 9, "escaped, with its quotes");
+    }
+
     #[test]
     fn calls_and_replies_cross_as_json() {
         let mut host = standin::StandIn::new(1_795_046_400);
@@ -690,6 +750,7 @@ mod tests {
         assert_eq!(reply["agendas"][0]["busy"], json!(false), "the agenda carries its busy suggestion");
         assert_eq!(reply["problem"], Value::Null);
         assert_eq!(reply.get("contacts"), None, "an extension that brings no contacts says nothing of them");
+        assert_eq!(reply.get("memo"), None, "an extension that keeps no memo says nothing of it");
         for wrong in [&br#"{"interface":2,"call":"refresh"}"#[..], br#"{"interface":1,"call":"dance"}"#, b"not json"] {
             let reply: Value = serde_json::from_str(&run::<Echo>(&mut host, wrong)).unwrap();
             assert_eq!(reply["problem"]["kind"], "changed", "{}", String::from_utf8_lossy(wrong));

@@ -75,7 +75,10 @@
    "attributes": {
     "name": "Collège de l'Exemple",
     "timeZone": "Europe/Paris",
-    "emsCode": "example"
+    "emsCode": "example",
+    "zipCode": "31000",
+    "city": "Toulouse",
+    "country": "France"
    }
   },
   {
@@ -84,7 +87,10 @@
    "attributes": {
     "name": "Lycée Fictif",
     "timeZone": "Europe/Paris",
-    "emsCode": "example"
+    "emsCode": "example",
+    "zipCode": "33000",
+    "city": "Bordeaux",
+    "country": null
    }
   }
  ]

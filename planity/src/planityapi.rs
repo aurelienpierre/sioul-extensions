@@ -463,7 +463,7 @@ pub const FEED_PATH: &str = "/getCalendarIcalEvents";
 /// log and kept only in the keyring.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
-    /// The whole address, as pasted (trimmed, any `#…` left out).
+    /// The whole address, as pasted, made plain (`plain`).
     pub address: String,
     pub calendar: String,
     pub business: String,
@@ -472,23 +472,85 @@ pub struct Link {
 
 impl Link {
     /// The link checked; what is wrong with it, otherwise (for the log, never the link itself).
-    pub fn read(text: &str) -> Result<Self, &'static str> {
-        let address = text.trim().split('#').next().unwrap_or("").to_string();
-        let rest = address.strip_prefix("https://").ok_or("the iCal private link is not https")?;
+    pub fn read(text: &str) -> Result<Self, String> {
+        let mut address = plain(text);
+        let rest = address.strip_prefix("https://").ok_or_else(|| "the iCal private link is not https".to_string())?;
         let authority = rest.split(['/', '?']).next().unwrap_or("");
         if !authority.eq_ignore_ascii_case(FEED_HOST) {
-            return Err("the iCal private link is not Planity's calendar export");
+            return Err("the iCal private link is not Planity's calendar export".into());
         }
         let path = rest[authority.len()..].split('?').next().unwrap_or("");
-        if path != FEED_PATH {
-            return Err("the iCal private link is not a calendar export");
+        if !export_path(path) {
+            return Err(format!("the iCal private link is not a calendar export (its path reads \"{}\")", shown_path(path)));
+        }
+        if path.ends_with('/') {
+            address = address.replacen(&format!("{FEED_PATH}/"), FEED_PATH, 1);
         }
         let value = |name: &str| url::query_value(&address, name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        let calendar = value("calendarId").ok_or("the iCal private link names no calendar")?;
-        let business = value("businessId").ok_or("the iCal private link names no business")?;
-        let key = value("key").ok_or("the iCal private link has no key")?;
+        let calendar = value("calendarId").ok_or_else(|| "the iCal private link names no calendar".to_string())?;
+        let business = value("businessId").ok_or_else(|| "the iCal private link names no business".to_string())?;
+        let key = value("key").ok_or_else(|| "the iCal private link has no key".to_string())?;
         Ok(Self { address, calendar, business, key })
     }
+}
+
+/// A path as a problem may show it: cut before anything that could begin a
+/// query or a value (`%`, `=`, `&`, `;`, `?`), 48 characters at most, so that
+/// the key never shows, even in a link escaped into its path.
+fn shown_path(path: &str) -> String {
+    let cut = path.split(['%', '=', '&', ';', '?']).next().unwrap_or("");
+    let mut shown: String = cut.chars().take(48).map(|c| if c.is_ascii_graphic() { c } else { '\u{FFFD}' }).collect();
+    if shown.len() < path.len() {
+        shown.push('…');
+    }
+    shown
+}
+
+/// Whether a path on Planity's host is a calendar export: the one known
+/// (`FEED_PATH`, any case, a slash after it or not), or another that says it
+/// is one (`ical` in it, or a `.ics` file), since Planity may name the export
+/// anew; never another of its calls (`getProAuthToken`). The link is only
+/// ever read with a GET, and what it answers must be a calendar to be read.
+fn export_path(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let path = path.strip_suffix('/').unwrap_or(&path);
+    path == FEED_PATH.to_ascii_lowercase() || ((path.contains("ical") || path.ends_with(".ics")) && !path.contains("auth") && !path.contains("token"))
+}
+
+/// A pasted link made plain, as a phone's clipboard or keyboard may bring it:
+/// every space, line break and invisible character taken out wherever it is
+/// (a zero-width space, a direction mark, a soft hyphen, a byte-order mark);
+/// `&amp;` read as `&` (a link copied out of a page's source or an email);
+/// a link escaped whole (`https%3A%2F%2F…`) read once; any words before it
+/// left out (`Lien : https://…`), and a closing mark after it (`.`, `)`, a
+/// quote); `webcal://`, `webcals://` and `http://` read as `https://`, the
+/// only way the link is ever asked; any `#…` left out.
+fn plain(text: &str) -> String {
+    let invisible = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
+    let mut s: String = text.chars().filter(|&c| !invisible(c)).collect();
+    if !s.contains("://") && s.to_ascii_lowercase().contains("%3a%2f%2f") {
+        s = s.replace("%3A", ":").replace("%3a", ":").replace("%2F", "/").replace("%2f", "/").replace("%3F", "?").replace("%3f", "?").replace("%26", "&").replace("%3D", "=").replace("%3d", "=");
+    }
+    s = s.replace("&amp;", "&");
+    // Only the query escaped (`…/getCalendarIcalEvents%3FcalendarId%3D…`).
+    if !s.contains('?') && s.to_ascii_lowercase().contains("%3f") {
+        s = s.replacen("%3F", "?", 1).replacen("%3f", "?", 1);
+        if let Some((head, query)) = s.split_once('?') {
+            s = format!("{head}?{}", query.replace("%3D", "=").replace("%3d", "=").replace("%26", "&"));
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(at) = ["https://", "http://", "webcals://", "webcal://"].iter().filter_map(|scheme| lower.find(scheme)).min() {
+        s = s[at..].to_string();
+    }
+    for scheme in ["webcals://", "webcal://", "https://", "http://"] {
+        if s.get(..scheme.len()).is_some_and(|head| head.eq_ignore_ascii_case(scheme)) {
+            s = format!("https://{}", &s[scheme.len()..]);
+            break;
+        }
+    }
+    let s = s.split('#').next().unwrap_or("");
+    s.trim_end_matches(['.', ',', ';', ':', ')', ']', '>', '"', '\'', '\u{00BB}', '\u{201D}', '\u{2019}']).to_string()
 }
 
 /// The calendar's feed, as text. A refusal of the key (401, 403) is the end
@@ -627,12 +689,43 @@ mod tests {
         let link = Link::read(&format!("  {good}  ")).unwrap();
         assert_eq!((link.address.as_str(), link.calendar.as_str(), link.business.as_str(), link.key.as_str()), (good, "-Cinvented0000000000", "-Binvented0000000000", "KEYinvented0000"));
         assert_eq!(Link::read(&format!("{good}#here")).unwrap().address, good, "a fragment is left out");
+        // What a phone's paste may bring around or inside the same link.
+        for pasted in [
+            format!("\u{200B}{good}\u{FEFF}"),
+            format!("\u{2068}{good}\u{2069}"),
+            good.replacen("?", "?\u{200B}", 1),
+            good.replacen("&key", "\n&key", 1),
+            good.replace('&', "&amp;"),
+            good.replacen("https://", "webcal://", 1),
+            good.replacen("https://", "webcals://", 1),
+            good.replacen("https://", "http://", 1),
+            good.replacen("https://", "HTTPS://", 1),
+            good.replacen("/getCalendarIcalEvents", "/getCalendarIcalEvents/", 1),
+            good.replacen("?calendarId=", "%3FcalendarId%3D", 1).replacen("&businessId=", "%26businessId%3D", 1).replacen("&key=", "%26key%3D", 1),
+            format!("Lien : {good}."),
+            format!("({good})"),
+            format!("\u{00AB} {good} \u{00BB}"),
+            good.replace(':', "%3A").replace('/', "%2F").replace('?', "%3F").replace('&', "%26").replace('=', "%3D"),
+        ] {
+            let link = Link::read(&pasted).unwrap_or_else(|why| panic!("{why}: {pasted:?}"));
+            assert_eq!(link.address, good, "{pasted:?}");
+            assert_eq!(link.key, "KEYinvented0000", "{pasted:?}");
+        }
+        let escaped = good.replacen("/getCalendarIcalEvents?", "/getCalendar%3FkeyHidden=KEYinvented0000/x?", 1);
+        let said = Link::read(&escaped).unwrap_err();
+        assert!(said.contains("\"/getCalendar…\"") && !said.contains("KEYinvented"), "{said}");
+        // Another name Planity may give its export is taken as it is.
+        for path in ["/getCalendarICalEvents", "/v2/getCalendarIcalEvents", "/calendar/ical", "/export/calendar.ics"] {
+            let other = good.replacen("/getCalendarIcalEvents", path, 1);
+            assert_eq!(Link::read(&other).map(|l| l.address), Ok(other.clone()), "{path}");
+        }
         for (wrong, why) in [
-            (good.replacen("https://", "http://", 1), "not https"),
+            (good.replacen("https://", "ftp://", 1), "not a web address"),
+            (good.replacen("/getCalendarIcalEvents", "/getIcalAuthToken", 1), "a token call"),
+            (good.replacen("/getCalendarIcalEvents", "/getCalendarEvents", 1), "not an export"),
             (good.replacen("product.api.euwest1.prod.planityapp.com", "product.api.euwest1.prod.planityapp.com.example.org", 1), "another host"),
             (good.replacen("product.api.euwest1.prod.planityapp.com", "product.api.euwest1.prod.planityapp.com:8443", 1), "a port"),
             (good.replacen("https://", "https://someone@", 1), "a user"),
-            (good.replacen("/getCalendarIcalEvents", "/getCalendarIcalEvents/x", 1), "another path"),
             (good.replacen("/getCalendarIcalEvents", "/getProAuthToken", 1), "another path"),
             (good.replacen("&key=KEYinvented0000", "", 1), "no key"),
             (good.replacen("key=KEYinvented0000", "key=", 1), "an empty key"),
@@ -641,6 +734,9 @@ mod tests {
             (String::new(), "nothing"),
         ] {
             assert!(Link::read(&wrong).is_err(), "{why}: {wrong}");
+            if let Err(said) = Link::read(&wrong) {
+                assert!(!said.contains("KEYinvented"), "the key never shows: {said}");
+            }
         }
     }
 

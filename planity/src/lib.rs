@@ -376,7 +376,7 @@ fn read(host: &mut dyn Host, mut kept: Kept, french: bool) -> RefreshReply {
         Some(Ok(link)) => Some(link.calendar.clone()),
         _ => None,
     };
-    let merged = merge::merge(feed.as_ref(), &appointments, (from_ts, until_ts), past, calendar.as_deref(), french);
+    let merged = merge::merge(feed.as_ref(), &appointments, (from_ts, until_ts), past, now, calendar.as_deref(), french);
     drop(appointments);
     for line in &merged.log {
         host.log(line);
