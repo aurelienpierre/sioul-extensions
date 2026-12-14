@@ -44,8 +44,10 @@
 //!    set brought, so that a task already made of it learns it closed rather
 //!    than being let go as gone; Sioul makes no task of a closed item. Three
 //!    pages a search a run: what is past them is read at the next runs, on
-//!    from the oldest change read, and until all of it is read no set is
-//!    handed whole, so that nothing is let go before it could be told it closed.
+//!    from the oldest change read, and until all of it is read (or while
+//!    one of its searches could not be asked: GitHub's limit, a failure) no
+//!    set is handed whole, so that nothing is let go before it could be told
+//!    it closed.
 //! 4. **The people of these threads** ([`people`]): who opened, commented on
 //!    or reviewed them in the last twelve months, as one set of contacts.
 //! 5. **GitHub's limits**: the requests one after the other; after
@@ -226,8 +228,11 @@ impl Extension for GitHub {
 
 /// What a search came to.
 enum Searched {
-    /// Its items, and whether they are all it holds.
-    Fresh { items: Vec<Item>, whole: bool },
+    /// Its items, whether they are all it holds, and whether pages were left
+    /// past those read (its bound of pages, GitHub's 1,000, a later page that
+    /// did not come): `whole` is false then too, and for an answer GitHub
+    /// says incomplete or an item that does not read, which `cut` is not.
+    Fresh { items: Vec<Item>, whole: bool, cut: bool },
     /// Not read: a problem worth saying, when the person can mend it or the extension needs an update.
     Failed(Option<Fault>),
 }
@@ -241,6 +246,7 @@ fn search_address(query: &str, page: usize) -> String {
 fn search(client: &mut Client, query: &str, pages: usize) -> Result<Searched, Stop> {
     let mut items = Vec::new();
     let mut whole = true;
+    let mut cut = false;
     for page in 1..=pages {
         if !client.may_ask(true) {
             // Not even asked (the run's bounds, its time, GitHub's limit): not read.
@@ -248,6 +254,7 @@ fn search(client: &mut Client, query: &str, pages: usize) -> Result<Searched, St
                 return Ok(Searched::Failed(None));
             }
             whole = false;
+            cut = true;
             break;
         }
         let got = client.get(&search_address(query, page), true)?;
@@ -258,6 +265,7 @@ fn search(client: &mut Client, query: &str, pages: usize) -> Result<Searched, St
                         return Ok(Searched::Failed(Some(Fault::Changed("a search's answer holds no items".into()))));
                     }
                     whole = false;
+                    cut = true;
                     break;
                 };
                 if body["incomplete_results"].as_bool() != Some(false) {
@@ -272,12 +280,14 @@ fn search(client: &mut Client, query: &str, pages: usize) -> Result<Searched, St
                 let total = body["total_count"].as_u64().unwrap_or(u64::MAX);
                 if total > (MOST_PAGES * PAGE) as u64 {
                     whole = false;
+                    cut = true;
                 }
                 if list.len() < PAGE || (page * PAGE) as u64 >= total {
                     break;
                 }
                 if page == pages {
                     whole = false;
+                    cut = true;
                 }
             }
             other if page == 1 => {
@@ -302,11 +312,12 @@ fn search(client: &mut Client, query: &str, pages: usize) -> Result<Searched, St
             // A later page that did not come: what came is not all.
             _ => {
                 whole = false;
+                cut = true;
                 break;
             }
         }
     }
-    Ok(Searched::Fresh { items, whole })
+    Ok(Searched::Fresh { items, whole, cut })
 }
 
 // ---------------------------------------------------------------- what left a set
@@ -392,7 +403,7 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
         }
         asked += 1;
         match search(client, query, MOST_PAGES)? {
-            Searched::Fresh { items, whole } => {
+            Searched::Fresh { items, whole, .. } => {
                 answered += 1;
                 let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
                 for item in items {
@@ -486,10 +497,10 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
                 continue;
             }
             let query = if cursors[index] > 0 { format!("{base} updated:{since}..{}", up_to(cursors[index])) } else { format!("{base} updated:>={since}") };
-            // Not read: asked again at the next run.
-            let Searched::Fresh { items, whole } = search(client, &query, FIRST_PAGES)? else { continue };
+            // Not read (GitHub's limit, a failure): asked again at the next run, no set whole meanwhile.
+            let Searched::Fresh { items, cut, .. } = search(client, &query, FIRST_PAGES)? else { continue };
             let oldest = items.iter().filter_map(|item| items::seconds(&item.updated)).min();
-            cursors[index] = next_cursor(cursors[index], whole, oldest);
+            cursors[index] = next_cursor(cursors[index], !cut, oldest);
             for item in items.into_iter().filter(|item| item.state != TaskState::Open && !data.contains_key(&item.id)) {
                 let why = if item.assigned.iter().any(|one| one.eq_ignore_ascii_case(login)) {
                     Why::Assigned
@@ -677,12 +688,14 @@ fn up_to(at: i64) -> String {
 }
 
 /// Where a search of a first run's read of what closed reads on at the next
-/// run, after one run of it: [`SWEPT`] once it was read to its end; else
-/// from the oldest change it read (that instant again, its range's end
-/// counts it), or a second before where it began when it read nothing older
-/// (it always goes on); where it was when it read nothing.
-fn next_cursor(cursor: i64, whole: bool, oldest: Option<i64>) -> i64 {
-    match (whole, oldest) {
+/// run, after one run of it: [`SWEPT`] once it `ended` (no page left past
+/// those read; an answer GitHub says incomplete counts as read, as it did
+/// before, so that a search GitHub keeps answering so never holds the sets
+/// for ever); else from the oldest change it read (that instant again, its
+/// range's end counts it), or a second before where it began when it read
+/// nothing older (it always goes on); where it was when it read nothing.
+fn next_cursor(cursor: i64, ended: bool, oldest: Option<i64>) -> i64 {
+    match (ended, oldest) {
         (true, _) => SWEPT,
         (false, Some(oldest)) if cursor <= 0 || oldest < cursor => oldest,
         (false, Some(_)) => cursor - 1,

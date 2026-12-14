@@ -903,23 +903,37 @@ fn a_secondary_limit_s_retry_after_is_obeyed() {
 #[test]
 fn a_good_answer_that_was_the_last_allowed_is_kept_then_nothing_more_is_asked() {
     // The third search of a run answers in full, saying it was the last request allowed (the thirtieth search of a minute).
-    let hub = usual();
-    let mut host = stand_in(&hub);
-    signed_in(&mut host);
-    let shared = Rc::clone(&hub);
-    host.web = Box::new(move |request| {
-        let mut answer = shared.borrow_mut().answer(request);
-        if request.url.contains("user-review-requested") {
-            answer.headers.retain(|(name, _)| !name.starts_with("x-ratelimit"));
-            answer.headers.extend([("x-ratelimit-remaining".to_string(), "0".to_string()), ("x-ratelimit-reset".to_string(), (NOW + 40).to_string()), ("x-ratelimit-resource".to_string(), "search".to_string())]);
+    let limited = |first_run: bool| {
+        let hub = usual();
+        let mut host = stand_in(&hub);
+        signed_in(&mut host);
+        if !first_run {
+            // A device that already read what closed in the ninety days.
+            host.memo = Some(json!({ "v": crate::memo::FORM, "a": ACCOUNT, "d": 1 }).to_string());
         }
-        answer
-    });
-    let reply = host.refresh::<GitHub>("en");
+        let shared = Rc::clone(&hub);
+        host.web = Box::new(move |request| {
+            let mut answer = shared.borrow_mut().answer(request);
+            if request.url.contains("user-review-requested") {
+                answer.headers.retain(|(name, _)| !name.starts_with("x-ratelimit"));
+                answer.headers.extend([("x-ratelimit-remaining".to_string(), "0".to_string()), ("x-ratelimit-reset".to_string(), (NOW + 40).to_string()), ("x-ratelimit-resource".to_string(), "search".to_string())]);
+            }
+            answer
+        });
+        let reply = host.refresh::<GitHub>("en");
+        (host, reply)
+    };
+    let (host, reply) = limited(false);
     assert_eq!(host.asked.len(), 3);
     assert_eq!((ids(&reply, "reviews"), set(&reply, "reviews")["whole"].as_bool()), (vec!["7000020".to_string()], Some(true)), "the answer that said so is kept");
     assert_eq!(memo(&host)["w"], json!(NOW + 40));
     assert_eq!(reply["problem"]["kind"], "unreachable");
+    // A first run whose search of what closed could not be asked: what came is kept, but no set is whole
+    // until that search is read (the GitHub review of 3 December 2026, M2), which the memo leaves to the next run.
+    let (host, reply) = limited(true);
+    assert_eq!(host.asked.len(), 3);
+    assert_eq!((ids(&reply, "reviews"), set(&reply, "reviews")["whole"].as_bool()), (vec!["7000020".to_string()], Some(false)));
+    assert_eq!((memo(&host)["d"].as_u64(), memo(&host)["k"].clone()), (None, json!([0, 0, 0])), "what closed: read from the newest at the next run");
 }
 
 #[test]
