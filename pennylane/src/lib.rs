@@ -533,8 +533,8 @@ fn later_id(a: &str, b: &str) -> String {
 /// read. The invoices are asked after the last one completed (`id gt`,
 /// sorted by id), each page no larger than the requests left can complete:
 /// the read moves on at every refresh, whatever the number of paid
-/// invoices, and lists no invoice twice. A request Pennylane refuses for good
-/// starts it again from its beginning at the next refresh.
+/// invoices, and lists no invoice twice. Stopped, it keeps its place; a list
+/// refused for good may drop it, once a day at most (`refused_list`).
 fn whole_read(api: &mut Api, memo: &mut Memo, read: &mut Read, since: &str, now: i64) -> Result<(), Stop> {
     let mut whole = match memo.whole.take() {
         Some(whole) => whole,
