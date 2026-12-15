@@ -20,6 +20,15 @@
 //!   change logs (`/changelogs/customers`, `/changelogs/customer_invoices`),
 //!   an invoice deleted handed on as gone. A change log that no longer reaches
 //!   back so far (422) starts a whole read again.
+//! - **Its requests are counted before they are asked** (15 December 2026):
+//!   an invoice may cost two more requests (its lines apart, its payments'
+//!   days), so a page of invoices is never larger than what is left of the
+//!   refresh's requests can complete; the whole read goes on after the last
+//!   invoice it completed (`id gt`, sorted by id), never the same page again;
+//!   the files Sioul wants again take 30 requests at most, going on after
+//!   the last one asked at the next refresh; what the change logs name waits
+//!   in the memo and is read as the requests allow. An answer of another
+//!   shape stops the read: never taken for whole, so nothing is let go.
 //! - **What it hands back**: the customers as one set of contacts, the
 //!   person's clients (`clients: true`), bound to the person's cards by a
 //!   number or an e-mail address; and the invoices as one set, each naming
@@ -52,14 +61,29 @@ sioul_extension::export!(Pennylane);
 pub const API: &str = "https://app.pennylane.com/api/external/v2";
 /// The hosts the manifest names for it: the API's (and the PDF's, once the sandbox shows where its links lead).
 pub const HOSTS: [&str; 1] = ["app.pennylane.com"];
+/// The methods its manifest entry names (`methods = ["GET"]`): Sioul's host
+/// refuses any other before anything is sent, whatever this code asks, so a
+/// token that could write is used for reading alone.
+pub const METHODS: [&str; 1] = ["GET"];
 const AGENT: &str = concat!("Sioul-extension-pennylane/", env!("CARGO_PKG_VERSION"));
 /// The most requests a refresh asks (Sioul allows 100 a call).
 const MOST_REQUESTS: u32 = 90;
+/// The most of them the files Sioul wants again take: the change logs and
+/// the whole read keep the rest.
+const WANTED_SHARE: u32 = 30;
+/// The most ids the change logs may leave to read across refreshes; past
+/// it, a whole read instead.
+const MOST_LEFT: usize = 1_000;
+/// The device's clock may run ahead of Pennylane's: the change logs are read
+/// from an hour before a whole read began, never from its very second.
+const MARGIN: i64 = 3_600;
 /// A page of a list, and of a change log.
 const PAGE: u32 = 100;
 const CHANGES_PAGE: u32 = 1000;
 /// The most pages of a whole read in one refresh: what Sioul's interpreter
 /// reads well within a call (about a thousand invoices with their lines).
+/// A page of invoices is also never larger than the refresh's requests left
+/// can complete (`invoice_page`).
 const PAGES: u32 = 10;
 /// How long Pennylane keeps its change logs: a whole read at least this often.
 const RETAINED: i64 = 28 * 86_400;
@@ -93,9 +117,17 @@ struct Kept {
 struct Whole {
     /// `customers`, then `invoices`.
     stage: String,
-    /// The next page's cursor; "" the first.
+    /// The customers' next page's cursor; "" the first.
     #[serde(default)]
     cursor: String,
+    /// The invoices: the id of the last one read whole; the next page asks
+    /// for those after it (sorted by id). "" none yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    after: String,
+    /// The first day of the invoices it reads (`date gteq`), fixed when it
+    /// began: a read across New Year keeps its filter. "" an older memo's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    since: String,
     /// When it began (seconds since 1970): the change logs are read from there next.
     began: i64,
     /// Every invoice's id read so far; empty past `MOST_LISTED` (`overflow`).
@@ -125,6 +157,14 @@ struct Memo {
     /// Nothing is asked before then: Pennylane said to wait (seconds since 1970).
     #[serde(default)]
     wait_until: i64,
+    /// What the change logs named, still to read: customers' and invoices' ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    customers_left: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    invoices_left: Vec<String>,
+    /// The last file wanted again that was asked: the next refresh goes on after it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    wanted_after: String,
 }
 
 impl Memo {
@@ -148,8 +188,11 @@ enum Stop {
     TooOld,
     /// The network, or Pennylane, failed.
     Unreachable(String),
-    /// An answer that does not read.
+    /// An answer that does not read, or not of the shape a list has.
     Changed(String),
+    /// A request Pennylane refuses for good (400, 404…): a whole read
+    /// starts again from its beginning rather than asking it again.
+    Rejected(String),
     /// This refresh's requests are spent.
     Spent,
 }
@@ -160,12 +203,19 @@ struct Api<'a> {
     token: String,
     company: String,
     asked: u32,
+    /// The most requests asked by now: `MOST_REQUESTS`, less while the files wanted take their share.
+    most: u32,
 }
 
 impl Api<'_> {
+    /// The requests left now.
+    fn left(&self) -> u32 {
+        self.most.saturating_sub(self.asked)
+    }
+
     /// A GET of `path` (with its query), its JSON answer.
     fn get(&mut self, path: &str) -> Result<Value, Stop> {
-        if self.asked >= MOST_REQUESTS {
+        if self.asked >= self.most {
             return Err(Stop::Spent);
         }
         self.asked += 1;
@@ -181,6 +231,7 @@ impl Api<'_> {
             403 => Err(Stop::Refused(format!("{step}: 403{}", error_of(&answer.body)))),
             422 if step.starts_with("/changelogs/") => Err(Stop::TooOld),
             429 => Err(Stop::Wait(answer.header("retry-after").and_then(|s| s.trim().parse::<i64>().ok()).filter(|s| *s > 0).unwrap_or(WAIT))),
+            status @ 400..=499 => Err(Stop::Rejected(format!("{step}: {status}{}", error_of(&answer.body)))),
             status => Err(Stop::Unreachable(format!("{step}: {status}{}", error_of(&answer.body)))),
         }
     }
@@ -193,12 +244,22 @@ fn error_of(body: &str) -> String {
     if said.is_empty() { String::new() } else { format!(" ({said})") }
 }
 
-/// A list's items, whether there is more, and the next page's cursor.
-fn page(value: &Value) -> (Vec<Value>, bool, String) {
-    let items = value["items"].as_array().cloned().unwrap_or_default();
+/// A list's items, and the next page's cursor when there is more. An answer
+/// of another shape (no list of `items`, no `has_more`, `has_more` without a
+/// `next_cursor`) stops the read (`Stop::Changed`): never taken for the end
+/// of a list, so that a whole read is never said whole on it and nothing is
+/// let go ("degraded, never destructive").
+fn page(value: &Value, step: &str) -> Result<(Vec<Value>, Option<String>), Stop> {
+    let shape = |what: &str| Stop::Changed(format!("{step}: an answer of another shape ({what})"));
+    let items = value["items"].as_array().ok_or_else(|| shape("no list of items"))?.clone();
+    if !value["has_more"].as_bool().ok_or_else(|| shape("no has_more"))? {
+        return Ok((items, None));
+    }
     let cursor = api::text(&value["next_cursor"]);
-    let more = value["has_more"].as_bool().unwrap_or(!cursor.is_empty()) && !cursor.is_empty();
-    (items, more, cursor)
+    if cursor.is_empty() {
+        return Err(shape("more announced without a cursor"));
+    }
+    Ok((items, Some(cursor)))
 }
 
 /// A filter of Pennylane's lists, as its query writes it.
@@ -220,7 +281,7 @@ impl Extension for Pennylane {
             return SignInReply::Problem(Problem::new(ProblemKind::SignIn, "the form: no token was given"));
         };
         host.hide(&[&token]);
-        let mut api = Api { host, token: token.clone(), company: call.choice.clone().unwrap_or_default(), asked: 0 };
+        let mut api = Api { host, token: token.clone(), company: call.choice.clone().unwrap_or_default(), asked: 0, most: MOST_REQUESTS };
         let me = match api.get("/me") {
             Ok(me) => me,
             Err(stop) => return SignInReply::Problem(problem_of(&stop)),
@@ -237,7 +298,7 @@ impl Extension for Pennylane {
         if call.choice.is_none() && me["company"].is_null() {
             match api.get("/companies") {
                 Ok(listed) => {
-                    let choices: Vec<Choice> = page(&listed).0.iter().filter_map(|c| Some(Choice { id: api::id(c), name: api::text(&c["name"]) }).filter(|c| !c.id.is_empty() && !c.name.is_empty())).collect();
+                    let choices: Vec<Choice> = page(&listed, "/companies").map(|p| p.0).unwrap_or_default().iter().filter_map(|c| Some(Choice { id: api::id(c), name: api::text(&c["name"]) }).filter(|c| !c.id.is_empty() && !c.name.is_empty())).collect();
                     match choices.len() {
                         0 => {}
                         1 => api.company = choices[0].id.clone(),
@@ -251,7 +312,7 @@ impl Extension for Pennylane {
                     }
                 }
                 // A company's own token reaches no list of companies: it is the company's.
-                Err(Stop::Refused(_)) | Err(Stop::Unreachable(_)) => {}
+                Err(Stop::Refused(_)) | Err(Stop::Unreachable(_)) | Err(Stop::Rejected(_)) => {}
                 Err(stop) => return SignInReply::Problem(problem_of(&stop)),
             }
         }
@@ -279,11 +340,12 @@ impl Extension for Pennylane {
             return Refreshed { reply: RefreshReply::default(), memo: None };
         }
         memo.wait_until = 0;
-        let mut api = Api { host, token: kept.t.clone(), company: kept.c.clone(), asked: 0 };
+        let mut api = Api { host, token: kept.t.clone(), company: kept.c.clone(), asked: 0, most: MOST_REQUESTS };
         let mut read = Read::default();
         let stop = refresh(&mut api, &mut memo, &mut read, &call.wanted_files, now).err();
         let (reply_problem, more) = match &stop {
-            None => (None, memo.whole.is_some()),
+            // More while a whole read is under way or due, or the change logs left something to read.
+            None => (None, memo.whole.is_some() || memo.whole_at == 0 || !memo.customers_left.is_empty() || !memo.invoices_left.is_empty()),
             Some(Stop::Spent) => (None, true),
             Some(Stop::Wait(seconds)) => {
                 memo.wait_until = now + seconds;
@@ -324,6 +386,7 @@ fn problem_of(stop: &Stop) -> Problem {
         Stop::TooOld => Problem::new(ProblemKind::Changed, "a change log that no longer reaches back so far"),
         Stop::Unreachable(why) => Problem::new(ProblemKind::Unreachable, why.clone()),
         Stop::Changed(why) => Problem::new(ProblemKind::Changed, why.clone()),
+        Stop::Rejected(why) => Problem::new(ProblemKind::Changed, format!("{why}: Pennylane refused the request (its API may have changed); a whole read starts again")),
         Stop::Spent => Problem::new(ProblemKind::Unreachable, "this refresh's requests were spent"),
     }
 }
@@ -356,16 +419,12 @@ impl Read {
     }
 }
 
-/// One refresh: the files Sioul wants first (fresh links), then a whole read
-/// when one is due or under way, else what changed since the last.
+/// One refresh: the files Sioul wants first (fresh links, `WANTED_SHARE`
+/// requests at most), then a whole read when one is due or under way, else
+/// what changed since the last.
 fn refresh(api: &mut Api, memo: &mut Memo, read: &mut Read, wanted: &[String], now: i64) -> Result<(), Stop> {
     let since_window = format!("{}-01-01", ical::civil(now.div_euclid(86_400)).0 - 1);
-    if !wanted.is_empty() {
-        let ids: Vec<String> = wanted.iter().filter(|id| id.bytes().all(|b| b.is_ascii_digit())).take(AT_ONCE).cloned().collect();
-        if !ids.is_empty() {
-            invoices_by_ids(api, read, &ids)?;
-        }
-    }
+    wanted_read(api, memo, read, wanted)?;
     let whole_due = memo.whole.is_some() || memo.invoices_at.is_empty() || memo.customers_at.is_empty() || now - memo.whole_at >= WHOLE_AGAIN;
     if whole_due {
         return whole_read(api, memo, read, &since_window, now);
@@ -382,116 +441,259 @@ fn refresh(api: &mut Api, memo: &mut Memo, read: &mut Read, wanted: &[String], n
     }
 }
 
+/// Whether completing `invoice` asks for the days its payments were matched.
+fn payments_asked(invoice: &Invoice) -> bool {
+    matches!(invoice.state.as_str(), "paid" | "partially_paid") || invoice.paid
+}
+
+/// The most invoices a page may hold now: its list's request, then at worst
+/// two more each (lines apart, payments' days), within what is left; none
+/// when not even one fits.
+fn invoice_page(api: &Api) -> u32 {
+    let left = api.left();
+    if left < 3 { 0 } else { PAGE.min((left - 1) / 2) }
+}
+
+/// The larger of two ids, as numbers.
+fn later_id(a: &str, b: &str) -> String {
+    let n = |id: &str| id.parse::<u64>().unwrap_or(0);
+    if n(b) > n(a) { b.to_string() } else { a.to_string() }
+}
+
 /// The whole read, paged: every customer, then every invoice since the
-/// window's start, `PAGES` pages a refresh; said whole once every page is read.
+/// window's start, `PAGES` pages a refresh; said whole once every page is
+/// read. The invoices are asked after the last one completed (`id gt`,
+/// sorted by id), each page no larger than the requests left can complete:
+/// the read moves on at every refresh, whatever the number of paid
+/// invoices, and lists no invoice twice. A request Pennylane refuses for good
+/// starts it again from its beginning at the next refresh.
 fn whole_read(api: &mut Api, memo: &mut Memo, read: &mut Read, since: &str, now: i64) -> Result<(), Stop> {
-    let mut whole = memo.whole.take().unwrap_or(Whole { stage: CUSTOMERS.into(), began: now, ..Whole::default() });
+    let mut whole = match memo.whole.take() {
+        Some(whole) => whole,
+        // A whole read reads everything again: what the change logs left goes with it.
+        None => {
+            memo.customers_left.clear();
+            memo.invoices_left.clear();
+            Whole { stage: CUSTOMERS.into(), began: now, since: since.to_string(), ..Whole::default() }
+        }
+    };
+    if whole.since.is_empty() {
+        whole.since = since.to_string();
+    }
+    let mut listed: BTreeSet<String> = whole.listed.iter().cloned().collect();
     let mut pages = 0;
     let result = (|| -> Result<(), Stop> {
         while pages < PAGES {
             pages += 1;
-            let cursor = if whole.cursor.is_empty() { String::new() } else { format!("&cursor={}", url::encode(&whole.cursor)) };
             if whole.stage == CUSTOMERS {
-                let (items, more, next) = page(&api.get(&format!("/customers?limit={PAGE}{cursor}"))?);
+                let cursor = if whole.cursor.is_empty() { String::new() } else { format!("&cursor={}", url::encode(&whole.cursor)) };
+                let (items, next) = page(&api.get(&format!("/customers?limit={PAGE}{cursor}"))?, "/customers")?;
                 items.iter().for_each(|c| read.add_customer(c));
-                if more {
-                    whole.cursor = next;
-                } else {
-                    whole.stage = INVOICES.into();
-                    whole.cursor.clear();
+                match next {
+                    Some(next) => whole.cursor = next,
+                    None => {
+                        whole.stage = INVOICES.into();
+                        whole.cursor.clear();
+                    }
                 }
                 continue;
             }
-            let path = format!("/customer_invoices?limit={PAGE}&sort=id&include=invoice_lines&filter={}{cursor}", filter("date", "gteq", Value::String(since.to_string())));
-            let (items, more, next) = page(&api.get(&path)?);
+            let limit = invoice_page(api);
+            if limit == 0 {
+                return Err(Stop::Spent);
+            }
+            let mut rules = vec![serde_json::json!({ "field": "date", "operator": "gteq", "value": whole.since })];
+            if !whole.after.is_empty() {
+                let after = whole.after.parse::<u64>().map_err(|_| Stop::Changed(format!("/customer_invoices: an id that is not a number ({})", whole.after.chars().take(20).collect::<String>())))?;
+                rules.push(serde_json::json!({ "field": "id", "operator": "gt", "value": after }));
+            }
+            let path = format!("/customer_invoices?limit={limit}&sort=id&include=invoice_lines&filter={}", url::encode(&Value::Array(rules).to_string()));
+            let (items, next) = page(&api.get(&path)?, "/customer_invoices")?;
+            let before = whole.after.clone();
             for value in &items {
                 let Some(invoice) = complete(api, value)? else { continue };
-                if whole.listed.len() < MOST_LISTED {
-                    whole.listed.push(invoice.id.clone());
-                } else {
-                    whole.overflow = true;
+                whole.after = later_id(&whole.after, &invoice.id);
+                if !listed.contains(&invoice.id) {
+                    if whole.listed.len() < MOST_LISTED {
+                        listed.insert(invoice.id.clone());
+                        whole.listed.push(invoice.id.clone());
+                    } else {
+                        whole.overflow = true;
+                    }
                 }
                 read.add_invoice(invoice);
             }
-            if !more {
-                // Every page read: whole, and the change logs from when it began.
+            if next.is_some() && whole.after == before {
+                // More announced, and nothing to go on after: the same page would come again.
+                return Err(Stop::Changed("/customer_invoices: more announced, no invoice to go on after".into()));
+            }
+            if next.is_none() {
+                // Every page read: whole, and the change logs from an hour before it began.
                 read.whole = !whole.overflow;
                 read.listed = if whole.overflow { Vec::new() } else { std::mem::take(&mut whole.listed) };
-                let began = ical::rfc3339(whole.began);
+                let began = ical::rfc3339(whole.began - MARGIN);
                 memo.customers_at = began.clone();
                 memo.invoices_at = began;
                 memo.whole_at = whole.began;
                 return Ok(());
             }
-            whole.cursor = next;
         }
         Err(Stop::Spent)
     })();
-    if result.is_err() {
-        memo.whole = Some(whole);
+    match &result {
+        Ok(()) => {}
+        Err(Stop::Rejected(_)) => api.host.log("refresh: Pennylane refused a request of the whole read; it starts again from its beginning at the next refresh"),
+        Err(_) => memo.whole = Some(whole),
     }
     result
 }
 
 /// An invoice read whole: its lines when its answer did not hold them, the
-/// days its payments were matched when it is paid, in part or whole.
+/// days its payments were matched when it is paid, in part or whole. Its
+/// requests are counted first: none is asked unless all of them fit.
 fn complete(api: &mut Api, value: &Value) -> Result<Option<Invoice>, Stop> {
     let Some(mut invoice) = api::invoice(value) else { return Ok(None) };
-    if !api::holds_lines(value) {
+    let lines = !api::holds_lines(value);
+    let payments = payments_asked(&invoice);
+    if api.left() < u32::from(lines) + u32::from(payments) {
+        return Err(Stop::Spent);
+    }
+    if lines {
         invoice.lines = api::lines_page(&api.get(&format!("/customer_invoices/{}/invoice_lines?limit={PAGE}", invoice.id))?);
     }
-    if matches!(invoice.state.as_str(), "paid" | "partially_paid") || invoice.paid {
+    if payments {
         invoice.paid_on = api::paid_days(&api.get(&format!("/customer_invoices/{}/matched_transactions?limit={PAGE}", invoice.id))?);
     }
     Ok(Some(invoice))
 }
 
-/// The invoices of `ids`, read again (fresh links for the files Sioul wants), a hundred at once.
-fn invoices_by_ids(api: &mut Api, read: &mut Read, ids: &[String]) -> Result<(), Stop> {
-    for chunk in ids.chunks(AT_ONCE) {
-        let numbers: Vec<Value> = chunk.iter().filter_map(|id| id.parse::<u64>().ok()).map(Value::from).collect();
+/// The invoices of `ids` read again, as many at once as the requests left
+/// can complete; how many ids were asked (from the first). Stops when the
+/// requests are spent.
+fn invoices_of(api: &mut Api, read: &mut Read, ids: &[String]) -> Result<usize, Stop> {
+    let take = (invoice_page(api) as usize).min(AT_ONCE).min(ids.len());
+    if take == 0 {
+        return Err(Stop::Spent);
+    }
+    let numbers: Vec<Value> = ids[..take].iter().filter_map(|id| id.parse::<u64>().ok()).map(Value::from).collect();
+    if !numbers.is_empty() {
         let path = format!("/customer_invoices?limit={PAGE}&include=invoice_lines&filter={}", filter("id", "in", Value::Array(numbers)));
-        for value in page(&api.get(&path)?).0 {
+        for value in page(&api.get(&path)?, "/customer_invoices")?.0 {
             if let Some(invoice) = complete(api, &value)? {
                 read.add_invoice(invoice);
             }
         }
     }
-    Ok(())
+    Ok(take)
 }
 
-/// What changed since the last read, from both change logs: the customers
-/// inserted or updated read again, then the invoices; an invoice deleted
-/// handed on as gone. Each log's place moves only as far as it was read.
+/// The files Sioul wants again: their invoices read for fresh links, within
+/// `WANTED_SHARE` requests, from after the last one asked at the previous
+/// refresh and round again, so that each is asked in turn however many
+/// cannot be fetched, and the rest of the refresh keeps its room.
+fn wanted_read(api: &mut Api, memo: &mut Memo, read: &mut Read, wanted: &[String]) -> Result<(), Stop> {
+    let mut ids: Vec<u64> = wanted.iter().filter_map(|id| id.parse::<u64>().ok()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let after = memo.wanted_after.parse::<u64>().unwrap_or(0);
+    let from = ids.partition_point(|id| *id <= after);
+    ids.rotate_left(from);
+    let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+    api.most = (api.asked + WANTED_SHARE).min(MOST_REQUESTS);
+    let mut at = 0;
+    let result = loop {
+        if at >= ids.len() {
+            break Ok(());
+        }
+        match invoices_of(api, read, &ids[at..]) {
+            Ok(taken) => {
+                at += taken;
+                memo.wanted_after = ids[at - 1].clone();
+            }
+            Err(stop) => break Err(stop),
+        }
+    };
+    api.most = MOST_REQUESTS;
+    match result {
+        // Its share spent: the others at the next refresh, the rest of this one goes on.
+        Err(Stop::Spent) => Ok(()),
+        other => other,
+    }
+}
+
+/// What changed since the last read, from both change logs, read first (a
+/// page holds a thousand changes): an invoice deleted handed on as gone at
+/// once; the customers and invoices inserted or updated wait in the memo and
+/// are read as the requests allow, the logs' places moved at once. Past
+/// `MOST_LEFT`, a whole read at the next refresh instead.
 fn changes(api: &mut Api, memo: &mut Memo, read: &mut Read) -> Result<(), Stop> {
-    let (customers, at) = changed(api, "/changelogs/customers", &memo.customers_at)?;
-    let ids: Vec<String> = customers.iter().filter(|(_, op)| op != "delete").map(|(id, _)| id.clone()).collect();
-    for chunk in ids.chunks(AT_ONCE) {
-        let numbers: Vec<Value> = chunk.iter().filter_map(|id| id.parse::<u64>().ok()).map(Value::from).collect();
-        for value in page(&api.get(&format!("/customers?limit={PAGE}&filter={}", filter("id", "in", Value::Array(numbers))))?).0 {
-            read.add_customer(&value);
+    let since = memo.customers_at.clone();
+    let (customers, at) = logged(api, memo, "/changelogs/customers", &since)?;
+    for (id, op) in customers {
+        if op != "delete" && !memo.customers_left.contains(&id) {
+            memo.customers_left.push(id);
         }
     }
     memo.customers_at = at;
-    let (invoices, at) = changed(api, "/changelogs/customer_invoices", &memo.invoices_at)?;
-    let mut seen = BTreeSet::new();
-    for (id, op) in invoices.iter().rev() {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        if op == "delete" && !read.gone.contains(id) {
-            read.gone.push(id.clone());
+    let since = memo.invoices_at.clone();
+    let (invoices, at) = logged(api, memo, "/changelogs/customer_invoices", &since)?;
+    // Each invoice's last word.
+    let mut last: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for (id, op) in invoices {
+        if last.insert(id.clone(), op).is_none() {
+            order.push(id);
         }
     }
-    let ids: Vec<String> = invoices.iter().filter(|(id, op)| op != "delete" && !read.gone.contains(id)).map(|(id, _)| id.clone()).fold(Vec::new(), |mut all, id| {
-        if !all.contains(&id) {
-            all.push(id);
+    for id in order {
+        if last.get(&id).map(String::as_str) == Some("delete") {
+            if !read.gone.contains(&id) {
+                read.gone.push(id.clone());
+            }
+            memo.invoices_left.retain(|left| *left != id);
+        } else if !memo.invoices_left.contains(&id) {
+            memo.invoices_left.push(id);
         }
-        all
-    });
-    invoices_by_ids(api, read, &ids)?;
+    }
     memo.invoices_at = at;
+    if memo.invoices_left.len() > MOST_LEFT || memo.customers_left.len() > MOST_LEFT {
+        api.host.log("refresh: more changes than a few refreshes read one by one; a whole read at the next refresh");
+        memo.customers_left.clear();
+        memo.invoices_left.clear();
+        memo.whole_at = 0;
+        return Ok(());
+    }
+    // The customers named, a hundred a request.
+    while !memo.customers_left.is_empty() {
+        let take = memo.customers_left.len().min(AT_ONCE);
+        let numbers: Vec<Value> = memo.customers_left[..take].iter().filter_map(|id| id.parse::<u64>().ok()).map(Value::from).collect();
+        if !numbers.is_empty() {
+            for value in page(&api.get(&format!("/customers?limit={PAGE}&filter={}", filter("id", "in", Value::Array(numbers))))?, "/customers")?.0 {
+                read.add_customer(&value);
+            }
+        }
+        memo.customers_left.drain(..take);
+    }
+    // The invoices named, as many at once as the requests left complete.
+    while !memo.invoices_left.is_empty() {
+        let taken = invoices_of(api, read, &memo.invoices_left.clone())?;
+        memo.invoices_left.drain(..taken);
+    }
     Ok(())
+}
+
+/// A change log read whole from `since` (`changed`); one longer than a
+/// refresh's requests makes the next refresh a whole read.
+fn logged(api: &mut Api, memo: &mut Memo, log: &str, since: &str) -> Result<(Vec<(String, String)>, String), Stop> {
+    changed(api, log, since).inspect_err(|stop| {
+        if *stop == Stop::Spent {
+            api.host.log("refresh: a change log longer than a refresh reads; a whole read at the next refresh");
+            memo.whole_at = 0;
+        }
+    })
 }
 
 /// A change log read from `since`: each item's id and operation, oldest
@@ -503,7 +705,7 @@ fn changed(api: &mut Api, log: &str, since: &str) -> Result<(Vec<(String, String
     let mut cursor = String::new();
     loop {
         let path = if cursor.is_empty() { format!("{log}?limit={CHANGES_PAGE}&start_date={}", url::encode(since)) } else { format!("{log}?limit={CHANGES_PAGE}&cursor={}", url::encode(&cursor)) };
-        let (items, more, next) = page(&api.get(&path)?);
+        let (items, next) = page(&api.get(&path)?, log)?;
         for item in &items {
             let id = api::id(item);
             if !id.is_empty() {
@@ -514,9 +716,9 @@ fn changed(api: &mut Api, log: &str, since: &str) -> Result<(Vec<(String, String
                 at = processed;
             }
         }
-        if !more {
-            return Ok((out, at));
+        match next {
+            Some(next) => cursor = next,
+            None => return Ok((out, at)),
         }
-        cursor = next;
     }
 }
