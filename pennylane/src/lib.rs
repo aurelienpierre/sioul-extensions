@@ -29,6 +29,11 @@
 //!   the last one asked at the next refresh; what the change logs name waits
 //!   in the memo and is read as the requests allow. An answer of another
 //!   shape stops the read: never taken for whole, so nothing is let go.
+//! - **Refusals, by their reach**: a detail refused for one invoice (404,
+//!   403, 410, 422 on its lines or payments) is that invoice's alone, kept
+//!   without it and asked again a day later; a list or a change log refused
+//!   for good restarts the whole read once a day at most; a 401 stops all
+//!   until a sign-in; a 429, or the service down with `retry-after`, waits.
 //! - **What it hands back**: the customers as one set of contacts, the
 //!   person's clients (`clients: true`), bound to the person's cards by a
 //!   number or an e-mail address; and the invoices as one set, each naming
@@ -50,7 +55,7 @@ mod recorded;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sioul_extension::{Call, Choice, ContactSet, Days, Extension, Host, Invoice, InvoiceSet, Problem, ProblemKind, RefreshReply, Refreshed, Request, SignInReply, ical, url};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The extension.
 pub struct Pennylane;
@@ -77,6 +82,12 @@ const MOST_LEFT: usize = 1_000;
 /// The device's clock may run ahead of Pennylane's: the change logs are read
 /// from an hour before a whole read began, never from its very second.
 const MARGIN: i64 = 3_600;
+/// A day: an invoice whose detail was refused is asked again after it, and a
+/// refused list restarts the whole read once in it at most.
+const DAY: i64 = 86_400;
+/// The most invoices kept with a detail refused (`Memo::details`): past it,
+/// the oldest mark goes, and its invoice is asked again.
+const MOST_DETAILS: usize = 500;
 /// A page of a list, and of a change log.
 const PAGE: u32 = 100;
 const CHANGES_PAGE: u32 = 1000;
@@ -165,6 +176,22 @@ struct Memo {
     /// The last file wanted again that was asked: the next refresh goes on after it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     wanted_after: String,
+    /// Invoices whose detail (lines, payments' days) Pennylane refused (404,
+    /// 403, 410, 422), by id, with when: kept without it, asked again a day
+    /// later, or when a change log names them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    details: BTreeMap<String, i64>,
+    /// When a refused list last restarted the whole read: once a day at most.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    restarted_at: i64,
+    /// Since when Pennylane refuses a list or a change log: said on the card
+    /// until a refresh goes through again. 0: it does not.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    refused_since: i64,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 impl Memo {
@@ -230,11 +257,18 @@ impl Api<'_> {
             401 => Err(Stop::SignIn(format!("{step}: 401, the token was refused or has expired"))),
             403 => Err(Stop::Refused(format!("{step}: 403{}", error_of(&answer.body)))),
             422 if step.starts_with("/changelogs/") => Err(Stop::TooOld),
-            429 => Err(Stop::Wait(answer.header("retry-after").and_then(|s| s.trim().parse::<i64>().ok()).filter(|s| *s > 0).unwrap_or(WAIT))),
+            429 => Err(Stop::Wait(retry_after(&answer).unwrap_or(WAIT))),
             status @ 400..=499 => Err(Stop::Rejected(format!("{step}: {status}{}", error_of(&answer.body)))),
+            // The service down for a while: waited for, as long as it says, when it says.
+            status @ 500..=599 if retry_after(&answer).is_some() => Err(Stop::Wait(retry_after(&answer).unwrap_or(WAIT))),
             status => Err(Stop::Unreachable(format!("{step}: {status}{}", error_of(&answer.body)))),
         }
     }
+}
+
+/// How long an answer says to wait (`retry-after`, in seconds), when it says.
+fn retry_after(answer: &sioul_extension::Answer) -> Option<i64> {
+    answer.header("retry-after").and_then(|s| s.trim().parse::<i64>().ok()).filter(|s| *s > 0)
 }
 
 /// Pennylane's own error words, short, never a value: its `error` or `message`.
@@ -386,7 +420,7 @@ fn problem_of(stop: &Stop) -> Problem {
         Stop::TooOld => Problem::new(ProblemKind::Changed, "a change log that no longer reaches back so far"),
         Stop::Unreachable(why) => Problem::new(ProblemKind::Unreachable, why.clone()),
         Stop::Changed(why) => Problem::new(ProblemKind::Changed, why.clone()),
-        Stop::Rejected(why) => Problem::new(ProblemKind::Changed, format!("{why}: Pennylane refused the request (its API may have changed); a whole read starts again")),
+        Stop::Rejected(why) => Problem::new(ProblemKind::Changed, format!("Pennylane refuses a list ({why}); the invoices kept stay as they are, and the whole read starts again once a day")),
         Stop::Spent => Problem::new(ProblemKind::Unreachable, "this refresh's requests were spent"),
     }
 }
@@ -424,21 +458,55 @@ impl Read {
 /// what changed since the last.
 fn refresh(api: &mut Api, memo: &mut Memo, read: &mut Read, wanted: &[String], now: i64) -> Result<(), Stop> {
     let since_window = format!("{}-01-01", ical::civil(now.div_euclid(86_400)).0 - 1);
-    wanted_read(api, memo, read, wanted)?;
-    let whole_due = memo.whole.is_some() || memo.invoices_at.is_empty() || memo.customers_at.is_empty() || now - memo.whole_at >= WHOLE_AGAIN;
-    if whole_due {
-        return whole_read(api, memo, read, &since_window, now);
-    }
-    match changes(api, memo, read) {
-        // The change log forgot: a whole read, at once.
-        Err(Stop::TooOld) => {
-            api.host.log("refresh: a change log no longer reaches back so far; a whole read begins");
-            memo.customers_at.clear();
-            memo.invoices_at.clear();
-            whole_read(api, memo, read, &since_window, now)
+    let result = (|| -> Result<(), Stop> {
+        wanted_read(api, memo, read, wanted, now)?;
+        let whole_due = memo.whole.is_some() || memo.invoices_at.is_empty() || memo.customers_at.is_empty() || now - memo.whole_at >= WHOLE_AGAIN;
+        if whole_due {
+            return whole_read(api, memo, read, &since_window, now);
+        }
+        match changes(api, memo, read, now) {
+            // The change log forgot: a whole read, at once.
+            Err(Stop::TooOld) => {
+                api.host.log("refresh: a change log no longer reaches back so far; a whole read begins");
+                memo.customers_at.clear();
+                memo.invoices_at.clear();
+                whole_read(api, memo, read, &since_window, now)
+            }
+            other => other,
+        }
+    })();
+    match result {
+        Err(Stop::Rejected(why)) => Err(refused_list(api, memo, now, &why)),
+        // Through: no refusal to say any more.
+        Ok(()) => {
+            memo.refused_since = 0;
+            Ok(())
+        }
+        Err(Stop::Spent) => {
+            memo.refused_since = 0;
+            Err(Stop::Spent)
         }
         other => other,
     }
+}
+
+/// A list or a change log Pennylane refuses for good (a 4xx but 401, 403,
+/// 429): the whole read starts again from its beginning, once a day at
+/// most; meanwhile what Sioul keeps stays as it is (nothing is handed as
+/// whole), and the card says why and since when.
+fn refused_list(api: &mut Api, memo: &mut Memo, now: i64, why: &str) -> Stop {
+    if memo.refused_since == 0 {
+        memo.refused_since = now;
+    }
+    if now - memo.restarted_at >= DAY {
+        memo.restarted_at = now;
+        memo.whole = None;
+        memo.whole_at = 0;
+        api.host.log("refresh: Pennylane refused a list; the whole read starts again from its beginning at the next refresh");
+    } else {
+        api.host.log("refresh: Pennylane refused a list again; the whole read starts again a day after it last did");
+    }
+    Stop::Rejected(format!("{why}; since {}", ical::rfc3339(memo.refused_since)))
 }
 
 /// Whether completing `invoice` asks for the days its payments were matched.
@@ -511,7 +579,7 @@ fn whole_read(api: &mut Api, memo: &mut Memo, read: &mut Read, since: &str, now:
             let (items, next) = page(&api.get(&path)?, "/customer_invoices")?;
             let before = whole.after.clone();
             for value in &items {
-                let Some(invoice) = complete(api, value)? else { continue };
+                let Some(invoice) = complete(api, value, &mut memo.details, now)? else { continue };
                 whole.after = later_id(&whole.after, &invoice.id);
                 if !listed.contains(&invoice.id) {
                     if whole.listed.len() < MOST_LISTED {
@@ -540,10 +608,9 @@ fn whole_read(api: &mut Api, memo: &mut Memo, read: &mut Read, since: &str, now:
         }
         Err(Stop::Spent)
     })();
-    match &result {
-        Ok(()) => {}
-        Err(Stop::Rejected(_)) => api.host.log("refresh: Pennylane refused a request of the whole read; it starts again from its beginning at the next refresh"),
-        Err(_) => memo.whole = Some(whole),
+    // Its place kept for the next refresh; a refused list may drop it (`refused_list`).
+    if result.is_err() {
+        memo.whole = Some(whole);
     }
     result
 }
@@ -551,18 +618,46 @@ fn whole_read(api: &mut Api, memo: &mut Memo, read: &mut Read, since: &str, now:
 /// An invoice read whole: its lines when its answer did not hold them, the
 /// days its payments were matched when it is paid, in part or whole. Its
 /// requests are counted first: none is asked unless all of them fit.
-fn complete(api: &mut Api, value: &Value) -> Result<Option<Invoice>, Stop> {
+///
+/// A detail Pennylane refuses for this invoice alone (404, 403, 410, 422)
+/// is this invoice's alone: it is kept without that detail, marked in
+/// `details`, and its details are asked again a day later (or when a change
+/// log names it, `changes`). It restarts nothing and is never gone. A 401,
+/// a 429 or the service down stop the refresh as any request does.
+fn complete(api: &mut Api, value: &Value, details: &mut BTreeMap<String, i64>, now: i64) -> Result<Option<Invoice>, Stop> {
     let Some(mut invoice) = api::invoice(value) else { return Ok(None) };
+    if details.get(&invoice.id).is_some_and(|at| now - at < DAY) {
+        return Ok(Some(invoice));
+    }
     let lines = !api::holds_lines(value);
     let payments = payments_asked(&invoice);
     if api.left() < u32::from(lines) + u32::from(payments) {
         return Err(Stop::Spent);
     }
+    let mut refused = false;
     if lines {
-        invoice.lines = api::lines_page(&api.get(&format!("/customer_invoices/{}/invoice_lines?limit={PAGE}", invoice.id))?);
+        match api.get(&format!("/customer_invoices/{}/invoice_lines?limit={PAGE}", invoice.id)) {
+            Ok(answer) => invoice.lines = api::lines_page(&answer),
+            Err(Stop::Rejected(_) | Stop::Refused(_)) => refused = true,
+            Err(stop) => return Err(stop),
+        }
     }
     if payments {
-        invoice.paid_on = api::paid_days(&api.get(&format!("/customer_invoices/{}/matched_transactions?limit={PAGE}", invoice.id))?);
+        match api.get(&format!("/customer_invoices/{}/matched_transactions?limit={PAGE}", invoice.id)) {
+            Ok(answer) => invoice.paid_on = api::paid_days(&answer),
+            Err(Stop::Rejected(_) | Stop::Refused(_)) => refused = true,
+            Err(stop) => return Err(stop),
+        }
+    }
+    if refused {
+        details.insert(invoice.id.clone(), now);
+        while details.len() > MOST_DETAILS {
+            let Some(oldest) = details.iter().min_by_key(|(_, at)| **at).map(|(id, _)| id.clone()) else { break };
+            details.remove(&oldest);
+        }
+        api.host.log("refresh: Pennylane refused a detail of one invoice; it is kept without it, asked again in a day");
+    } else {
+        details.remove(&invoice.id);
     }
     Ok(Some(invoice))
 }
@@ -570,7 +665,7 @@ fn complete(api: &mut Api, value: &Value) -> Result<Option<Invoice>, Stop> {
 /// The invoices of `ids` read again, as many at once as the requests left
 /// can complete; how many ids were asked (from the first). Stops when the
 /// requests are spent.
-fn invoices_of(api: &mut Api, read: &mut Read, ids: &[String]) -> Result<usize, Stop> {
+fn invoices_of(api: &mut Api, read: &mut Read, ids: &[String], details: &mut BTreeMap<String, i64>, now: i64) -> Result<usize, Stop> {
     let take = (invoice_page(api) as usize).min(AT_ONCE).min(ids.len());
     if take == 0 {
         return Err(Stop::Spent);
@@ -579,7 +674,7 @@ fn invoices_of(api: &mut Api, read: &mut Read, ids: &[String]) -> Result<usize, 
     if !numbers.is_empty() {
         let path = format!("/customer_invoices?limit={PAGE}&include=invoice_lines&filter={}", filter("id", "in", Value::Array(numbers)));
         for value in page(&api.get(&path)?, "/customer_invoices")?.0 {
-            if let Some(invoice) = complete(api, &value)? {
+            if let Some(invoice) = complete(api, &value, details, now)? {
                 read.add_invoice(invoice);
             }
         }
@@ -591,7 +686,7 @@ fn invoices_of(api: &mut Api, read: &mut Read, ids: &[String]) -> Result<usize, 
 /// `WANTED_SHARE` requests, from after the last one asked at the previous
 /// refresh and round again, so that each is asked in turn however many
 /// cannot be fetched, and the rest of the refresh keeps its room.
-fn wanted_read(api: &mut Api, memo: &mut Memo, read: &mut Read, wanted: &[String]) -> Result<(), Stop> {
+fn wanted_read(api: &mut Api, memo: &mut Memo, read: &mut Read, wanted: &[String], now: i64) -> Result<(), Stop> {
     let mut ids: Vec<u64> = wanted.iter().filter_map(|id| id.parse::<u64>().ok()).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -608,7 +703,7 @@ fn wanted_read(api: &mut Api, memo: &mut Memo, read: &mut Read, wanted: &[String
         if at >= ids.len() {
             break Ok(());
         }
-        match invoices_of(api, read, &ids[at..]) {
+        match invoices_of(api, read, &ids[at..], &mut memo.details, now) {
             Ok(taken) => {
                 at += taken;
                 memo.wanted_after = ids[at - 1].clone();
@@ -629,7 +724,7 @@ fn wanted_read(api: &mut Api, memo: &mut Memo, read: &mut Read, wanted: &[String
 /// once; the customers and invoices inserted or updated wait in the memo and
 /// are read as the requests allow, the logs' places moved at once. Past
 /// `MOST_LEFT`, a whole read at the next refresh instead.
-fn changes(api: &mut Api, memo: &mut Memo, read: &mut Read) -> Result<(), Stop> {
+fn changes(api: &mut Api, memo: &mut Memo, read: &mut Read, now: i64) -> Result<(), Stop> {
     let since = memo.customers_at.clone();
     let (customers, at) = logged(api, memo, "/changelogs/customers", &since)?;
     for (id, op) in customers {
@@ -654,8 +749,12 @@ fn changes(api: &mut Api, memo: &mut Memo, read: &mut Read) -> Result<(), Stop> 
                 read.gone.push(id.clone());
             }
             memo.invoices_left.retain(|left| *left != id);
-        } else if !memo.invoices_left.contains(&id) {
-            memo.invoices_left.push(id);
+        } else {
+            // Named by the log: its details asked again, refused before or not.
+            memo.details.remove(&id);
+            if !memo.invoices_left.contains(&id) {
+                memo.invoices_left.push(id);
+            }
         }
     }
     memo.invoices_at = at;
@@ -679,7 +778,8 @@ fn changes(api: &mut Api, memo: &mut Memo, read: &mut Read) -> Result<(), Stop> 
     }
     // The invoices named, as many at once as the requests left complete.
     while !memo.invoices_left.is_empty() {
-        let taken = invoices_of(api, read, &memo.invoices_left.clone())?;
+        let left = memo.invoices_left.clone();
+        let taken = invoices_of(api, read, &left, &mut memo.details, now)?;
         memo.invoices_left.drain(..taken);
     }
     Ok(())

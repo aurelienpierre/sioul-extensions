@@ -586,3 +586,124 @@ fn a_whole_read_across_new_year_keeps_its_first_day() {
         .collect();
     assert!(!firsts.is_empty() && firsts.iter().all(|d| d == "2025-01-01"), "{firsts:?}");
 }
+
+/// A detail Pennylane refuses for one invoice alone (a 404 on its payments'
+/// days) is that invoice's alone (the coordinator's word of 15 December
+/// 2026): the read ends whole, the twenty-nine others with their details,
+/// the one kept without it and marked; asked again only a day later, never
+/// gone, nothing restarted.
+#[test]
+fn one_invoice_whose_detail_is_refused_is_kept_without_it() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    {
+        let mut f = fake.borrow_mut();
+        f.invoices = paid(5001, 30);
+        f.instead.push(("/customer_invoices/5015/matched_transactions".into(), 404, r#"{"error":"Not found"}"#.into(), Vec::new()));
+    }
+    let mut host = signed_in(&fake, "");
+    let (replies, memo) = until_done(&fake, &mut host, None, 2);
+    let last = replies.last().unwrap();
+    assert_eq!(last["invoices"]["whole"], true, "{last}");
+    assert_eq!(last["invoices"]["listed"].as_array().unwrap().len(), 30, "listed: never gone");
+    let items = last["invoices"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 30);
+    for item in items {
+        let id = item["id"].as_str().unwrap();
+        if id == "5015" {
+            assert!(item.get("paid_on").is_none_or(|days| days == &json!([])), "kept without its detail: {item}");
+        } else {
+            assert_eq!(item["paid_on"], json!(["2026-11-25"]), "{id}");
+        }
+    }
+    let kept: Value = serde_json::from_str(memo.as_deref().unwrap()).unwrap();
+    assert_eq!(kept["details"]["5015"], NOW, "marked, with when");
+    // Within the day: not asked again, even wanted.
+    host.now = NOW + 3600;
+    let before = fake.borrow().seen.len();
+    let (soon, _) = counted(&fake, &mut host, memo.as_deref(), &["5015"]);
+    assert!(soon["problem"].is_null(), "{soon}");
+    assert!(!fake.borrow().seen[before..].iter().any(|r| r.url.contains("/5015/matched_transactions")), "not before a day");
+    // A day later, answered: asked again, its mark gone.
+    fake.borrow_mut().instead.clear();
+    host.now = NOW + DAY_LATER;
+    let before = fake.borrow().seen.len();
+    let (later, _) = counted(&fake, &mut host, soon["memo"].as_str(), &["5015"]);
+    assert!(fake.borrow().seen[before..].iter().any(|r| r.url.contains("/5015/matched_transactions")), "asked again a day later");
+    assert_eq!(later["invoices"]["items"][0]["paid_on"], json!(["2026-11-25"]));
+    let kept: Value = serde_json::from_str(later["memo"].as_str().unwrap()).unwrap();
+    assert!(kept.get("details").is_none(), "{kept}");
+}
+
+/// A day and a minute.
+const DAY_LATER: i64 = 86_400 + 60;
+
+/// A list Pennylane refuses for good restarts the whole read once a day at
+/// most: refused twice in a day, it restarts once; the card says why and
+/// since when; nothing is handed as whole meanwhile. A day later it may
+/// restart again.
+#[test]
+fn a_list_refused_twice_in_a_day_restarts_once() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().instead.push(("/customer_invoices".into(), 400, r#"{"error":"Invalid filter"}"#.into(), Vec::new()));
+    let mut host = signed_in(&fake, "");
+    let first = refresh(&mut host, None, &[]);
+    assert_eq!(first["problem"]["kind"], "changed", "{first}");
+    assert!(first["problem"]["detail"].as_str().unwrap().contains("since 2026-12-14T10:00:00Z"), "{first}");
+    assert!(first.get("invoices").is_none(), "nothing whole, nothing gone");
+    let memo: Value = serde_json::from_str(first["memo"].as_str().unwrap()).unwrap();
+    assert!(memo.get("whole").is_none(), "restarted: {memo}");
+    // Again within the day: it starts from its beginning, is refused again, and keeps its place.
+    fake.borrow_mut().seen.clear();
+    host.now += 60;
+    let second = refresh(&mut host, first["memo"].as_str(), &[]);
+    assert!(fake.borrow().seen[0].url.contains("/customers?"), "the restart of the first refusal");
+    assert!(second["problem"]["detail"].as_str().unwrap().contains("since 2026-12-14T10:00:00Z"), "since the first: {second}");
+    let memo: Value = serde_json::from_str(second["memo"].as_str().unwrap()).unwrap();
+    assert_eq!(memo["whole"]["stage"], "invoices", "not restarted twice in a day: {memo}");
+    fake.borrow_mut().seen.clear();
+    host.now += 60;
+    let third = refresh(&mut host, second["memo"].as_str(), &[]);
+    assert!(fake.borrow().seen[0].url.contains("/customer_invoices?"), "the same place, no restart");
+    // A day after the restart: it may restart again.
+    host.now = NOW + DAY_LATER;
+    let fourth = refresh(&mut host, third["memo"].as_str(), &[]);
+    let memo: Value = serde_json::from_str(fourth["memo"].as_str().unwrap()).unwrap();
+    assert!(memo.get("whole").is_none(), "restarted again after a day: {memo}");
+}
+
+/// The token refused (401), even on one invoice's detail, stops the
+/// refresh with a sign-in problem: nothing is marked, nothing said whole.
+#[test]
+fn a_401_on_a_detail_stops_everything_until_a_sign_in() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().instead.push(("/customer_invoices/1003/matched_transactions".into(), 401, r#"{"error":"Unauthorized"}"#.into(), Vec::new()));
+    let reply = refresh(&mut signed_in(&fake, ""), None, &[]);
+    assert_eq!(reply["problem"]["kind"], "sign-in", "{reply}");
+    assert!(reply["invoices"].get("whole").is_none(), "{reply}");
+    let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
+    assert!(memo.get("details").is_none(), "a 401 is no invoice's own: {memo}");
+}
+
+/// Pennylane asks to wait (429), on a detail too, or says it is down for a
+/// while (503 with retry-after): the refresh waits as long as it says,
+/// nothing marked; down without saying how long, it says it is unreachable.
+#[test]
+fn a_429_or_a_service_down_waits_as_it_says() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().instead.push(("/customer_invoices/1003/matched_transactions".into(), 429, "{}".into(), vec![("retry-after".into(), "45".into())]));
+    let reply = refresh(&mut signed_in(&fake, ""), None, &[]);
+    assert!(reply["problem"].is_null(), "{reply}");
+    let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
+    assert_eq!(memo["wait_until"], NOW + 45);
+    assert!(memo.get("details").is_none(), "a wait is no invoice's own: {memo}");
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().instead.push(("/customer_invoices".into(), 503, "{}".into(), vec![("retry-after".into(), "120".into())]));
+    let reply = refresh(&mut signed_in(&fake, ""), None, &[]);
+    assert!(reply["problem"].is_null(), "{reply}");
+    let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
+    assert_eq!(memo["wait_until"], NOW + 120);
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().instead.push(("/customer_invoices".into(), 503, "{}".into(), Vec::new()));
+    let reply = refresh(&mut signed_in(&fake, ""), None, &[]);
+    assert_eq!(reply["problem"]["kind"], "unreachable", "{reply}");
+}
