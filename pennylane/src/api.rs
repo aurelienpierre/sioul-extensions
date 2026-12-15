@@ -143,9 +143,14 @@ pub fn invoice(value: &Value) -> Option<Invoice> {
         return None;
     }
     let state = first(value, &["status"]);
+    // Pennylane's `amount` is in euros, its `currency_*` in the invoice's
+    // currency; what is left to pay says no currency: read only for an
+    // invoice in euros, where both are one (the sandbox may tell more).
+    let currency = first(value, &["currency"]).to_ascii_uppercase();
+    let euros = currency.is_empty() || currency == "EUR";
     let draft = value["draft"].as_bool().unwrap_or(false) || state == "draft";
     let credit = value["credit_note"].as_bool().unwrap_or(false) || state == "credit_note" || first(value, &["kind", "invoice_kind"]) == "credit_note";
-    let left = amount(&value["remaining_amount_with_tax"]);
+    let left = if euros { amount(&value["remaining_amount_with_tax"]) } else { String::new() };
     let paid = value["paid"].as_bool().unwrap_or(false) || state == "paid";
     let url = first(value, &["public_file_url", "file_url"]);
     let file = (!draft && url.starts_with("https://")).then(|| InvoiceFile { url, name: first(value, &["filename", "file_name"]) });
@@ -163,8 +168,8 @@ pub fn invoice(value: &Value) -> Option<Invoice> {
         due: day(&value["deadline"]),
         service_from: day(&value["performance_date"]),
         service_to: day(&value["performance_end_date"]),
-        currency: first(value, &["currency"]).to_ascii_uppercase(),
-        total: Some(amount(&value["currency_amount"])).filter(|a| !a.is_empty()).unwrap_or_else(|| amount(&value["amount"])),
+        total: Some(amount(&value["currency_amount"])).filter(|a| !a.is_empty() || !euros).unwrap_or_else(|| amount(&value["amount"])),
+        currency,
         before_tax: amount(&value["currency_amount_before_tax"]),
         tax: amount(&value["currency_tax"]),
         left,
@@ -254,6 +259,13 @@ mod tests {
         // An amount Sioul would not read is left out, never the invoice.
         assert_eq!(invoice(&json!({ "id": 1004, "currency_amount": 1.2e30 })).unwrap().total, "");
         assert!(!holds_lines(&json!({ "invoice_lines": { "url": "https://app.pennylane.com/x" } })));
+        // Another currency: never the euros' `amount` for its total, and what is left (no currency said) not read.
+        let dollars = invoice(&json!({ "id": 1005, "status": "upcoming", "currency": "USD", "amount": "92.50", "remaining_amount_with_tax": "92.50" })).unwrap();
+        assert_eq!((dollars.total.as_str(), dollars.left.as_str(), dollars.currency.as_str()), ("", "", "USD"));
+        let dollars = invoice(&json!({ "id": 1006, "currency": "usd", "amount": "92.50", "currency_amount": "100.00", "remaining_amount_with_tax": "92.50" })).unwrap();
+        assert_eq!((dollars.total.as_str(), dollars.left.as_str()), ("100.00", ""));
+        let euros = invoice(&json!({ "id": 1007, "amount": "120.00", "remaining_amount_with_tax": "20.00" })).unwrap();
+        assert_eq!((euros.total.as_str(), euros.left.as_str()), ("120.00", "20.00"), "no currency said: euros, as Pennylane's default");
         assert_eq!(paid_days(&json!({ "items": [{ "date": "2026-11-22", "label": "a bank's words" }, { "date": "2026-11-21T08:00:00Z" }, { "date": "2026-11-22" }] })), vec!["2026-11-21".to_string(), "2026-11-22".to_string()]);
     }
 }
