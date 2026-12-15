@@ -9,7 +9,7 @@
 //! Nothing here is real but Pennylane's API address. The stand-in host
 //! answers only the hosts the extension names (`HOSTS`), as Sioul does.
 
-use crate::{HOSTS, Pennylane};
+use crate::{HOSTS, METHODS, Pennylane};
 use serde_json::{Value, json};
 use sioul_extension::standin::StandIn;
 use sioul_extension::{Answer, Request, run, url};
@@ -76,7 +76,10 @@ impl Fake {
 
     fn list(&self, items: &[Value], url_: &str) -> Value {
         let at: usize = url::query_value(url_, "cursor").and_then(|c| c.parse().ok()).unwrap_or(0);
-        let end = (at + self.per_page).min(items.len());
+        // A page of `limit` at most, as Pennylane answers (1 to 100).
+        let limit: usize = url::query_value(url_, "limit").and_then(|l| l.parse().ok()).unwrap_or(20);
+        assert!((1..=100).contains(&limit), "a limit Pennylane refuses: {limit}");
+        let end = (at + self.per_page.min(limit)).min(items.len());
         let more = end < items.len();
         json!({ "items": items[at.min(items.len())..end], "has_more": more, "next_cursor": if more { Value::String(end.to_string()) } else { Value::Null } })
     }
@@ -89,14 +92,19 @@ impl Fake {
             return Answer { status: *status, headers: headers.clone(), body: body.clone() };
         }
         let ok = |value: Value| Answer::new(200, value.to_string());
+        // Every rule of the filter holds (Pennylane's filter is a list of rules, all of them).
         let filtered = |items: &[Value]| -> Vec<Value> {
             let Some(filter) = url::query_value(&request.url, "filter").and_then(|f| serde_json::from_str::<Value>(&f).ok()) else { return items.to_vec() };
-            let rule = &filter[0];
-            match rule["operator"].as_str() {
-                Some("in") => items.iter().filter(|i| rule["value"].as_array().is_some_and(|ids| ids.contains(&i["id"]))).cloned().collect(),
-                Some("gteq") => items.iter().filter(|i| i[rule["field"].as_str().unwrap_or("")].as_str().unwrap_or("") >= rule["value"].as_str().unwrap_or("")).cloned().collect(),
-                _ => items.to_vec(),
-            }
+            let holds = |item: &Value, rule: &Value| -> bool {
+                let field = &item[rule["field"].as_str().unwrap_or("")];
+                match rule["operator"].as_str() {
+                    Some("in") => rule["value"].as_array().is_some_and(|ids| ids.contains(field)),
+                    Some("gteq") => field.as_str().unwrap_or("") >= rule["value"].as_str().unwrap_or(""),
+                    Some("gt") => field.as_u64().unwrap_or(0) > rule["value"].as_u64().unwrap_or(0),
+                    other => panic!("an operator the stand-in does not know: {other:?}"),
+                }
+            };
+            items.iter().filter(|i| filter.as_array().unwrap().iter().all(|rule| holds(i, rule))).cloned().collect()
         };
         match bare.as_str() {
             "/me" => ok(self.me.clone()),
@@ -115,13 +123,20 @@ impl Fake {
                 }
                 ok(self.list(&items, &request.url))
             }
-            "/changelogs/customers" => ok(json!({ "items": self.customer_changes, "has_more": false, "next_cursor": null })),
-            "/changelogs/customer_invoices" => ok(json!({ "items": self.invoice_changes, "has_more": false, "next_cursor": null })),
+            // A change log from its `start_date` on, as Pennylane keeps it.
+            "/changelogs/customers" => ok(json!({ "items": since(&self.customer_changes, &request.url), "has_more": false, "next_cursor": null })),
+            "/changelogs/customer_invoices" => ok(json!({ "items": since(&self.invoice_changes, &request.url), "has_more": false, "next_cursor": null })),
             path if path.ends_with("/invoice_lines") => ok(json!({ "items": [{ "label": "Massage apart", "quantity": "1", "raw_currency_unit_price": "100.00", "vat_rate": "FR_200" }], "has_more": false })),
             path if path.ends_with("/matched_transactions") => ok(json!({ "items": [{ "id": 9, "date": "2026-11-25", "label": "a bank's own words", "amount": "120.00" }], "has_more": false })),
             _ => Answer::new(404, r#"{"error":"Not found"}"#),
         }
     }
+}
+
+/// The changes of a log processed at its `start_date` or after.
+fn since(changes: &[Value], url_: &str) -> Vec<Value> {
+    let start = url::query_value(url_, "start_date").unwrap_or_default();
+    changes.iter().filter(|c| c["processed_at"].as_str().unwrap_or("") >= start.as_str()).cloned().collect()
 }
 
 /// A stand-in host before the fake Pennylane, its hosts the extension's own.
@@ -228,7 +243,7 @@ fn a_first_read_is_whole() {
     assert!(!reply.to_string().contains("a bank's own words"));
     assert_eq!((items[3]["kind"].as_str(), items[3]["credits"].as_str()), (Some("credit-note"), Some("1003")));
     let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
-    assert_eq!((memo["customers_at"].as_str(), memo["invoices_at"].as_str()), (Some("2026-12-14T10:00:00Z"), Some("2026-12-14T10:00:00Z")));
+    assert_eq!((memo["customers_at"].as_str(), memo["invoices_at"].as_str()), (Some("2026-12-14T09:00:00Z"), Some("2026-12-14T09:00:00Z")), "an hour before it began: a clock ahead misses nothing");
     assert!(fake.borrow().seen.iter().any(|r| r.url.contains("include=invoice_lines")));
     assert!(fake.borrow().seen.iter().all(|r| r.method == "GET"));
 }
@@ -284,7 +299,7 @@ fn later_reads_take_what_changed() {
     assert_eq!(set["gone"], json!(["1002"]));
     assert!(set.get("whole").is_none(), "a change log's read is never whole");
     let seen = &fake.borrow().seen;
-    assert!(seen.iter().any(|r| r.url.contains("/changelogs/customer_invoices?") && r.url.contains("start_date=2026-12-14T10%3A00%3A00Z")), "from where the whole read began");
+    assert!(seen.iter().any(|r| r.url.contains("/changelogs/customer_invoices?") && r.url.contains("start_date=2026-12-14T09%3A00%3A00Z")), "from an hour before the whole read began");
     let memo: Value = serde_json::from_str(later["memo"].as_str().unwrap()).unwrap();
     assert_eq!((memo["customers_at"].as_str(), memo["invoices_at"].as_str()), (Some("2026-12-14T11:00:00Z"), Some("2026-12-14T11:06:00Z")));
 }
@@ -370,4 +385,204 @@ fn a_refresh_without_a_good_token_asks_for_a_sign_in() {
     let reply = refresh(&mut signed_in(&fake, ""), None, &[]);
     assert_eq!(reply["problem"]["kind"], "refused");
     assert!(reply["problem"]["detail"].as_str().unwrap().contains("Missing scope"), "{reply}");
+}
+
+/// Paid invoices from `from`, `count` of them: each asks one request more (its payments' days).
+fn paid(from: u64, count: u64) -> Vec<Value> {
+    (from..from + count).map(|id| invoice(id, json!({ "status": "paid", "paid": true, "remaining_amount_with_tax": "0.00" }))).collect()
+}
+
+/// One refresh, and how many requests it asked: never more than a refresh's 90.
+fn counted(fake: &Rc<RefCell<Fake>>, host: &mut StandIn, memo: Option<&str>, wanted: &[&str]) -> (Value, usize) {
+    let before = fake.borrow().seen.len();
+    let reply = refresh(host, memo, wanted);
+    let asked = fake.borrow().seen.len() - before;
+    assert!(asked <= 90, "a refresh asked {asked} requests");
+    assert!(fake.borrow().seen[before..].iter().all(|r| METHODS.contains(&r.method)), "only the methods its entry names");
+    (reply, asked)
+}
+
+/// Refreshes a minute apart while one says `more`, `most` at most: the replies, and the memo after them.
+fn until_done(fake: &Rc<RefCell<Fake>>, host: &mut StandIn, memo: Option<String>, most: usize) -> (Vec<Value>, Option<String>) {
+    let mut memo = memo;
+    let mut replies = Vec::new();
+    for _ in 0..most {
+        let (reply, _) = counted(fake, host, memo.as_deref(), &[]);
+        assert!(reply["problem"].is_null(), "{reply}");
+        if let Some(kept) = reply["memo"].as_str() {
+            memo = Some(kept.to_string());
+        }
+        let more = reply["more"] == true;
+        replies.push(reply);
+        if !more {
+            return (replies, memo);
+        }
+        host.now += 60;
+    }
+    panic!("still more after {most} refreshes");
+}
+
+/// The ids of the invoices every reply handed.
+fn handed(replies: &[Value]) -> Vec<String> {
+    replies.iter().flat_map(|r| r["invoices"]["items"].as_array().cloned().unwrap_or_default()).map(|i| i["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// A page of a hundred paid invoices, each asking one request more, never
+/// stops the whole read (the review of 15 December 2026, B2): no page asks
+/// more than what is left of the refresh's requests, the read goes on after
+/// the last invoice it completed, and ends in two refreshes, each within
+/// its 90 requests, every invoice listed once and handed with its payments' days.
+#[test]
+fn a_page_of_a_hundred_paid_invoices_never_stops_the_whole_read() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().invoices = paid(2001, 100);
+    let mut host = signed_in(&fake, "");
+    let (replies, _) = until_done(&fake, &mut host, None, 3);
+    assert_eq!(replies.len(), 2, "more than one refresh's requests, then done");
+    assert_eq!(replies[0]["more"], true);
+    let last = replies.last().unwrap();
+    assert_eq!(last["invoices"]["whole"], true, "{last}");
+    let listed: Vec<String> = last["invoices"]["listed"].as_array().unwrap().iter().map(|i| i.as_str().unwrap().to_string()).collect();
+    assert_eq!(listed.len(), 100);
+    assert_eq!(listed.iter().collect::<std::collections::BTreeSet<_>>().len(), 100, "nothing listed twice");
+    let handed = handed(&replies);
+    assert_eq!(handed.len(), 100, "each handed once: {handed:?}");
+    assert!(replies.iter().flat_map(|r| r["invoices"]["items"].as_array().cloned().unwrap_or_default()).all(|i| i["paid_on"] == json!(["2026-11-25"])));
+    // Never a page larger than Pennylane takes, nor than what is left can complete.
+    for request in fake.borrow().seen.iter().filter(|r| r.url.contains("/customer_invoices?")) {
+        let limit: u32 = url::query_value(&request.url, "limit").unwrap().parse().unwrap();
+        assert!((1..=44).contains(&limit), "{limit}");
+    }
+}
+
+/// Two hundred files that cannot be fetched, wanted again at every refresh
+/// (B2): their invoices take thirty requests at most, going on after the
+/// last one asked, so that each is asked in a few refreshes; the change logs
+/// are read at every refresh all the same.
+#[test]
+fn two_hundred_files_wanted_again_leave_room_for_the_change_logs() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().invoices = paid(3001, 200);
+    let mut host = signed_in(&fake, "");
+    let (_, memo) = until_done(&fake, &mut host, None, 4);
+    let mut memo = memo;
+    let ids: Vec<String> = (3001..3201).map(|id: u64| id.to_string()).collect();
+    let wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut asked_again = std::collections::BTreeSet::new();
+    for n in 0..10 {
+        host.now += 3 * 3600;
+        let before = fake.borrow().seen.len();
+        let (reply, _) = counted(&fake, &mut host, memo.as_deref(), &wanted);
+        assert!(reply["problem"].is_null(), "{reply}");
+        memo = reply["memo"].as_str().map(str::to_string).or(memo);
+        let seen = fake.borrow().seen[before..].to_vec();
+        assert!(seen.iter().any(|r| r.url.contains("/changelogs/customer_invoices?")), "refresh {n}: the change logs read");
+        for request in seen.iter().filter(|r| r.url.contains("/customer_invoices?")) {
+            let filter: Value = serde_json::from_str(&url::query_value(&request.url, "filter").unwrap()).unwrap();
+            asked_again.extend(filter[0]["value"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()));
+        }
+        if asked_again.len() == 200 {
+            assert!(n >= 6, "thirty requests a refresh at most: {n}");
+            return;
+        }
+    }
+    panic!("only {} of the 200 asked again in ten refreshes", asked_again.len());
+}
+
+/// A hundred invoices changed between two refreshes (a bank's sync marking
+/// them paid, B2): the change logs' places move at once, what they name
+/// waits in the memo and is read over two refreshes, each within its
+/// requests, every changed invoice handed.
+#[test]
+fn a_hundred_invoices_changed_are_read_over_a_few_refreshes() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().invoices = paid(4001, 100);
+    let mut host = signed_in(&fake, "");
+    let (_, memo) = until_done(&fake, &mut host, None, 3);
+    fake.borrow_mut().invoice_changes = (4001..4101u64).map(|id| json!({ "id": id, "operation": "update", "processed_at": format!("2026-12-14T11:{:02}:{:02}Z", (id - 4001) / 60, (id - 4001) % 60) })).collect();
+    host.now = NOW + 3 * 3600;
+    let (replies, memo) = until_done(&fake, &mut host, memo, 3);
+    assert_eq!(replies.len(), 2, "two refreshes");
+    let first: Value = serde_json::from_str(replies[0]["memo"].as_str().unwrap()).unwrap();
+    assert_eq!(first["invoices_at"], "2026-12-14T11:01:39Z", "the log's place moved at once");
+    assert!(first["invoices_left"].as_array().is_some_and(|left| !left.is_empty()), "the rest waits in the memo");
+    let handed: std::collections::BTreeSet<String> = handed(&replies).into_iter().collect();
+    assert_eq!(handed.len(), 100);
+    let last: Value = serde_json::from_str(memo.as_deref().unwrap()).unwrap();
+    assert!(last.get("invoices_left").is_none(), "nothing left");
+}
+
+/// An answer that does not have a list's shape stops the read (the review
+/// of 15 December 2026, S1): said as a change of Pennylane's, never said
+/// whole, nothing handed as gone; the whole read waits where it stood.
+#[test]
+fn an_answer_of_another_shape_is_never_taken_for_whole() {
+    for body in [r#"{"data":[]}"#, r#"{"items":[],"has_more":true,"next_cursor":null}"#, r#"{"items":[]}"#, r#"{"items":{},"has_more":false}"#] {
+        let fake = Rc::new(RefCell::new(Fake::company()));
+        fake.borrow_mut().instead.push(("/customer_invoices".into(), 200, body.into(), Vec::new()));
+        let reply = refresh(&mut signed_in(&fake, ""), None, &[]);
+        assert_eq!(reply["problem"]["kind"], "changed", "{body}: {reply}");
+        assert!(reply.get("invoices").is_none(), "{body}: nothing whole, nothing gone: {reply}");
+        let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
+        assert_eq!(memo["whole"]["stage"], "invoices", "{body}: the whole read waits where it stood");
+    }
+    // In a change log: its place does not move, nothing is gone.
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    let mut host = signed_in(&fake, "");
+    let first = refresh(&mut host, None, &[]);
+    fake.borrow_mut().instead.push(("/changelogs/customer_invoices".into(), 200, r#"{"items":[{"id":1001,"operation":"delete"}],"has_more":true}"#.into(), Vec::new()));
+    host.now = NOW + 3 * 3600;
+    let later = refresh(&mut host, first["memo"].as_str(), &[]);
+    assert_eq!(later["problem"]["kind"], "changed", "{later}");
+    assert!(later.get("invoices").is_none(), "nothing handed as gone: {later}");
+}
+
+/// A request of a whole read that Pennylane refuses for good (400) starts it
+/// again from its beginning at the next refresh, never the same place again
+/// (the review of 15 December 2026, N3).
+#[test]
+fn a_whole_read_refused_for_good_starts_again_from_its_beginning() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().instead.push(("/customer_invoices".into(), 400, r#"{"error":"Invalid filter"}"#.into(), Vec::new()));
+    let mut host = signed_in(&fake, "");
+    let first = refresh(&mut host, None, &[]);
+    assert_eq!(first["problem"]["kind"], "changed", "{first}");
+    let memo: Value = serde_json::from_str(first["memo"].as_str().unwrap()).unwrap();
+    assert!(memo.get("whole").is_none(), "its place forgotten: {memo}");
+    {
+        let mut f = fake.borrow_mut();
+        f.instead.clear();
+        f.seen.clear();
+    }
+    host.now += 60;
+    let again = refresh(&mut host, first["memo"].as_str(), &[]);
+    assert!(fake.borrow().seen[0].url.contains("/customers?"), "from its beginning");
+    assert_eq!(again["invoices"]["whole"], true, "{again}");
+}
+
+/// A whole read under way at New Year keeps the first day it began with:
+/// its pages are asked with the same filter on both sides of midnight.
+#[test]
+fn a_whole_read_across_new_year_keeps_its_first_day() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    {
+        let mut f = fake.borrow_mut();
+        f.per_page = 1;
+        f.customers = (1..=18).map(|n| json!({ "id": 100 + n, "name": format!("Customer {n}") })).collect();
+    }
+    let mut host = signed_in(&fake, "");
+    host.now = 1_798_758_000; // 2026-12-31T23:00:00Z
+    let first = refresh(&mut host, None, &[]);
+    assert_eq!(first["more"], true);
+    host.now += 2 * 3600; // 2027-01-01T01:00:00Z
+    let second = refresh(&mut host, first["memo"].as_str(), &[]);
+    assert!(second["problem"].is_null(), "{second}");
+    let firsts: Vec<String> = fake
+        .borrow()
+        .seen
+        .iter()
+        .filter(|r| r.url.contains("/customer_invoices?"))
+        .map(|r| serde_json::from_str::<Value>(&url::query_value(&r.url, "filter").unwrap()).unwrap()[0]["value"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!firsts.is_empty() && firsts.iter().all(|d| d == "2025-01-01"), "{firsts:?}");
 }
