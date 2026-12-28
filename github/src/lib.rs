@@ -218,7 +218,7 @@ impl Extension for GitHub {
                         None
                     }
                 };
-                Refreshed { reply: RefreshReply { problem: Some(fault.problem()), ..RefreshReply::default() }, tasks: Vec::new(), memo, let_go: Vec::new() }
+                Refreshed { reply: RefreshReply { problem: Some(fault.problem()), ..RefreshReply::default() }, tasks: Vec::new(), memo, let_go: Vec::new(), readings: Vec::new() }
             }
         }
     }
@@ -676,7 +676,7 @@ fn read(client: &mut Client, old: &Memo, now: i64, call: &Call, login: &str) -> 
     if let Some(fault) = &said {
         client.host.log(&format!("refresh: {}", fault.detail()));
     }
-    Ok(Refreshed { reply: RefreshReply { contacts: vec![people.set], problem: said.map(|fault| fault.problem()), ..RefreshReply::default() }, tasks, memo: Some(memo.text()), let_go: vec![people::SET_ID.into()] })
+    Ok(Refreshed { reply: RefreshReply { contacts: vec![people.set], problem: said.map(|fault| fault.problem()), ..RefreshReply::default() }, tasks, memo: Some(memo.text()), let_go: vec![people::SET_ID.into()], readings: Vec::new() })
 }
 
 /// An instant as a search's `updated:` range ends with it: GitHub's documented
