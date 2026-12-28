@@ -535,6 +535,45 @@ pub struct Refreshed {
     /// (a business's clients) say nothing of it, and a deleted card comes
     /// back while the service still has its person.
     pub let_go: Vec<String>,
+    /// Only for an extension whose manifest says it brings `readings`: the
+    /// readings of the body's charge, one a day ([`MOST_READINGS`] at most,
+    /// each day once). Left out of the JSON when there are none.
+    pub readings: Vec<Reading>,
+}
+
+/// The most days of readings a reply holds (Sioul's `reply::MOST_READINGS`).
+pub const MOST_READINGS: usize = 62;
+
+/// One day's reading of the body's charge (Sioul's docs/extensions.md, "What
+/// it hands back: readings"): each charge a whole number from 0 to 100 (Sioul
+/// drops any other), the times as RFC 3339 instants. Brand-free: Sioul keeps
+/// the extension's id as its source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct Reading {
+    /// The day the morning belongs to, `2026-12-28`.
+    pub day: String,
+    /// The morning's highest charge: the value Sioul weighs the day by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub morning: Option<u8>,
+    /// What the night charged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub charged: Option<u8>,
+    /// What the day drained, as far as it was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drained: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lowest: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highest: Option<u8>,
+    /// The night before was worn, with no gap longer than an hour: only then
+    /// does the morning weigh on the day.
+    pub covered: bool,
+    /// When it was read (RFC 3339, UTC).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub read: String,
+    /// When the watch last gave its service its data (RFC 3339, UTC).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub synced: String,
 }
 
 impl From<RefreshReply> for Refreshed {
@@ -558,6 +597,9 @@ impl Serialize for Refreshed {
         }
         if let Some(memo) = &self.memo {
             reply["memo"] = Value::String(memo.clone());
+        }
+        if !self.readings.is_empty() {
+            reply["readings"] = serde_json::to_value(&self.readings).map_err(S::Error::custom)?;
         }
         reply.serialize(serializer)
     }
