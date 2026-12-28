@@ -422,7 +422,7 @@ fn read(host: &mut dyn Host, mut kept: Kept, french: bool) -> RefreshReply {
             Err(fault) => host.log(&format!("refresh: {noted}, not noted on this device: {}", fault.detail())),
         }
     }
-    RefreshReply { agendas, contacts, problem }
+    RefreshReply { agendas, contacts, problem, ..RefreshReply::default() }
 }
 
 /// Each calendar's events as iCalendar text, by calendar id, with its name

@@ -101,7 +101,7 @@ pub struct Outcome {
 impl Outcome {
     /// The set with nobody, when it has no address book: nothing asked.
     pub fn none(french: bool) -> Self {
-        Self { set: ContactSet { id: SET_ID.into(), name: (if french { FR } else { EN }).into(), people: Vec::new() }, read: Vec::new(), asked: Vec::new(), line: "people: not brought, nothing asked".into() }
+        Self { set: ContactSet { id: SET_ID.into(), name: (if french { FR } else { EN }).into(), people: Vec::new(), ..ContactSet::default() }, read: Vec::new(), asked: Vec::new(), line: "people: not brought, nothing asked".into() }
     }
 }
 
@@ -310,7 +310,7 @@ pub fn read(client: &mut Client, threads: &[Thread], read: &BTreeMap<String, i64
         counts.join(", "),
         asked.len()
     );
-    Ok(Outcome { set: ContactSet { id: SET_ID.into(), name: (if french { FR } else { EN }).into(), people: contacts }, read: read_now, asked, line })
+    Ok(Outcome { set: ContactSet { id: SET_ID.into(), name: (if french { FR } else { EN }).into(), people: contacts, ..ContactSet::default() }, read: read_now, asked, line })
 }
 
 #[cfg(test)]
