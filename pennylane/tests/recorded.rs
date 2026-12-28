@@ -215,8 +215,8 @@ fn a_firm_s_token_asks_which_company() {
     assert!(fake.borrow().seen.iter().rev().take(3).all(|r| r.headers.iter().any(|(n, v)| n == "X-Company-Id" && v == "502")), "every request names the company");
 }
 
-/// The first read is whole: every customer as a client, every invoice since
-/// 1 January of last year with its lines, a draft without its file, a paid
+/// The first read is whole: every customer as a client, every invoice of the
+/// whole history (no day's filter, no period) with its lines, a draft without its file, a paid
 /// one with the days its payments were matched, and the set said whole.
 #[test]
 fn a_first_read_is_whole() {
@@ -231,7 +231,8 @@ fn a_first_read_is_whole() {
     assert_eq!(customers["people"][1]["ids"], json!([{ "kind": "vat", "value": "FR00123456789" }, { "kind": "siren", "value": "123456789" }]));
     let set = &reply["invoices"];
     assert_eq!((set["whole"].as_bool(), set["customers"].as_str()), (Some(true), Some("customers")));
-    assert_eq!(set["period"], json!({ "from": "2025-01-01", "until": "2026-12-14" }));
+    assert!(set.get("period").is_none(), "the whole history: no period: {set}");
+    assert!(fake.borrow().seen.iter().filter(|r| r.url.contains("/customer_invoices?")).all(|r| url::query_value(&r.url, "filter").is_none()), "no day's filter");
     assert_eq!(set["listed"], json!(["1001", "1002", "1003", "1004"]));
     let items = set["items"].as_array().unwrap();
     assert_eq!(items.len(), 4);
@@ -560,10 +561,10 @@ fn a_whole_read_refused_for_good_starts_again_from_its_beginning() {
     assert_eq!(again["invoices"]["whole"], true, "{again}");
 }
 
-/// A whole read under way at New Year keeps the first day it began with:
-/// its pages are asked with the same filter on both sides of midnight.
+/// A whole read under way at New Year reads the whole history on both
+/// sides of midnight: no page is asked with a day's filter.
 #[test]
-fn a_whole_read_across_new_year_keeps_its_first_day() {
+fn a_whole_read_across_new_year_asks_no_day() {
     let fake = Rc::new(RefCell::new(Fake::company()));
     {
         let mut f = fake.borrow_mut();
@@ -577,14 +578,39 @@ fn a_whole_read_across_new_year_keeps_its_first_day() {
     host.now += 2 * 3600; // 2027-01-01T01:00:00Z
     let second = refresh(&mut host, first["memo"].as_str(), &[]);
     assert!(second["problem"].is_null(), "{second}");
-    let firsts: Vec<String> = fake
-        .borrow()
-        .seen
-        .iter()
-        .filter(|r| r.url.contains("/customer_invoices?"))
-        .map(|r| serde_json::from_str::<Value>(&url::query_value(&r.url, "filter").unwrap()).unwrap()[0]["value"].as_str().unwrap().to_string())
-        .collect();
-    assert!(!firsts.is_empty() && firsts.iter().all(|d| d == "2025-01-01"), "{firsts:?}");
+    let asked: Vec<String> = fake.borrow().seen.iter().filter(|r| r.url.contains("/customer_invoices?")).map(|r| url::query_value(&r.url, "filter").unwrap_or_default()).collect();
+    assert!(!asked.is_empty() && asked.iter().all(|f| !f.contains("date")), "{asked:?}");
+}
+
+/// A memo of an older version, whose whole read began from 1 January of the
+/// year before, begins a whole read of the whole history at once instead of
+/// the change logs; one under way keeps its first day until it ends.
+#[test]
+fn an_older_memo_reads_the_whole_history_at_once() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    let mut host = signed_in(&fake, "");
+    let first = refresh(&mut host, None, &[]);
+    let mut memo: Value = serde_json::from_str(first["memo"].as_str().unwrap()).unwrap();
+    assert_eq!(memo["history"], true, "{memo}");
+    memo.as_object_mut().unwrap().remove("history");
+    host.now += 3600;
+    let seen = fake.borrow().seen.len();
+    let again = refresh(&mut host, Some(&memo.to_string()), &[]);
+    assert!(again["problem"].is_null(), "{again}");
+    let asked: Vec<String> = fake.borrow().seen[seen..].iter().map(|r| r.url.clone()).collect();
+    assert!(asked.iter().any(|u| u.contains("/customers?")) && !asked.iter().any(|u| u.contains("/changelogs/")), "a whole read, not the change logs: {asked:?}");
+    assert_eq!(again["invoices"]["whole"], true, "{again}");
+    // A read an older version began keeps its first day, and says its period.
+    let mut under_way: Value = serde_json::from_str(again["memo"].as_str().unwrap()).unwrap();
+    under_way["whole"] = json!({ "stage": "invoices", "cursor": "", "since": "2025-01-01", "began": host.now, "listed": [] });
+    host.now += 3600;
+    let seen = fake.borrow().seen.len();
+    let older = refresh(&mut host, Some(&under_way.to_string()), &[]);
+    let filters: Vec<String> = fake.borrow().seen[seen..].iter().filter(|r| r.url.contains("/customer_invoices?")).map(|r| url::query_value(&r.url, "filter").unwrap_or_default()).collect();
+    assert!(!filters.is_empty() && filters.iter().all(|f| f.contains("2025-01-01")), "{filters:?}");
+    assert_eq!(older["invoices"]["period"]["from"], "2025-01-01", "{older}");
+    let after: Value = serde_json::from_str(older["memo"].as_str().unwrap()).unwrap();
+    assert_eq!(after["history"], false, "a read from a first day is not the whole history: the next refresh reads it whole");
 }
 
 /// A detail Pennylane refuses for one invoice alone (a 404 on its payments'

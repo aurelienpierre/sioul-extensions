@@ -14,7 +14,8 @@
 //! - **What it reads**, by GET alone: the customers (`/customers`) and the
 //!   customer invoices (`/customer_invoices`, their lines with
 //!   `include=invoice_lines`, the days of the payments matched to a paid one),
-//!   from 1 January of last year. The first read, and one each four weeks
+//!   the whole history, with no day's filter (a practitioner's invoices are
+//!   also their list of clients). The first read, and one each four weeks
 //!   (how long Pennylane keeps its change logs), is whole, paged over several
 //!   refreshes (`more`); the others read only what changed since, from the
 //!   change logs (`/changelogs/customers`, `/changelogs/customer_invoices`),
@@ -135,8 +136,9 @@ struct Whole {
     /// for those after it (sorted by id). "" none yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     after: String,
-    /// The first day of the invoices it reads (`date gteq`), fixed when it
-    /// began: a read across New Year keeps its filter. "" an older memo's.
+    /// The first day of the invoices it reads (`date gteq`), for a read an
+    /// older version began from 1 January of the year before; "" the whole
+    /// history, every read this version begins.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     since: String,
     /// When it began (seconds since 1970): the change logs are read from there next.
@@ -162,6 +164,11 @@ struct Memo {
     /// When the last whole read began (seconds since 1970); 0 never.
     #[serde(default)]
     whole_at: i64,
+    /// The last whole read ended reading the whole history (an older
+    /// version read from 1 January of the year before): false, and a whole
+    /// read begins at once.
+    #[serde(default)]
+    history: bool,
     /// A whole read under way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     whole: Option<Whole>,
@@ -390,7 +397,6 @@ impl Extension for Pennylane {
         };
         api.host.log(&format!("refresh: {} requests; {} customers, {} invoices, {} gone{}", api.asked, read.customers.len(), read.invoices.len(), read.gone.len(), if read.whole { "; a whole read ended" } else { "" }));
         let today = ical::civil(now.div_euclid(86_400));
-        let from = format!("{}-01-01", today.0 - 1);
         let mut reply = RefreshReply { more, problem: reply_problem, ..RefreshReply::default() };
         if !read.customers.is_empty() {
             reply.contacts = vec![ContactSet { id: CUSTOMERS.into(), name: if call.french() { "Clients Pennylane".into() } else { "Pennylane customers".into() }, people: read.customers, clients: true }];
@@ -400,7 +406,8 @@ impl Extension for Pennylane {
                 id: INVOICES.into(),
                 name: if call.french() { "Factures Pennylane".into() } else { "Pennylane invoices".into() },
                 customers: CUSTOMERS.into(),
-                period: Some(Days { from, until: format!("{:04}-{:02}-{:02}", today.0, today.1, today.2) }),
+                // The whole history: no period, every invoice kept is the service's to say gone.
+                period: (!read.since.is_empty()).then(|| Days { from: read.since.clone(), until: format!("{:04}-{:02}-{:02}", today.0, today.1, today.2) }),
                 whole: read.whole,
                 listed: read.listed,
                 items: read.invoices,
@@ -433,6 +440,8 @@ struct Read {
     gone: Vec<String>,
     whole: bool,
     listed: Vec<String>,
+    /// The first day a whole read under way reads from ("" the whole history).
+    since: String,
 }
 
 impl Read {
@@ -457,12 +466,11 @@ impl Read {
 /// requests at most), then a whole read when one is due or under way, else
 /// what changed since the last.
 fn refresh(api: &mut Api, memo: &mut Memo, read: &mut Read, wanted: &[String], now: i64) -> Result<(), Stop> {
-    let since_window = format!("{}-01-01", ical::civil(now.div_euclid(86_400)).0 - 1);
     let result = (|| -> Result<(), Stop> {
         wanted_read(api, memo, read, wanted, now)?;
-        let whole_due = memo.whole.is_some() || memo.invoices_at.is_empty() || memo.customers_at.is_empty() || now - memo.whole_at >= WHOLE_AGAIN;
+        let whole_due = memo.whole.is_some() || !memo.history || memo.invoices_at.is_empty() || memo.customers_at.is_empty() || now - memo.whole_at >= WHOLE_AGAIN;
         if whole_due {
-            return whole_read(api, memo, read, &since_window, now);
+            return whole_read(api, memo, read, now);
         }
         match changes(api, memo, read, now) {
             // The change log forgot: a whole read, at once.
@@ -470,7 +478,7 @@ fn refresh(api: &mut Api, memo: &mut Memo, read: &mut Read, wanted: &[String], n
                 api.host.log("refresh: a change log no longer reaches back so far; a whole read begins");
                 memo.customers_at.clear();
                 memo.invoices_at.clear();
-                whole_read(api, memo, read, &since_window, now)
+                whole_read(api, memo, read, now)
             }
             other => other,
         }
@@ -528,26 +536,24 @@ fn later_id(a: &str, b: &str) -> String {
     if n(b) > n(a) { b.to_string() } else { a.to_string() }
 }
 
-/// The whole read, paged: every customer, then every invoice since the
-/// window's start, `PAGES` pages a refresh; said whole once every page is
+/// The whole read, paged: every customer, then every invoice Pennylane
+/// holds, whatever its day, `PAGES` pages a refresh; said whole once every page is
 /// read. The invoices are asked after the last one completed (`id gt`,
 /// sorted by id), each page no larger than the requests left can complete:
 /// the read moves on at every refresh, whatever the number of paid
 /// invoices, and lists no invoice twice. Stopped, it keeps its place; a list
 /// refused for good may drop it, once a day at most (`refused_list`).
-fn whole_read(api: &mut Api, memo: &mut Memo, read: &mut Read, since: &str, now: i64) -> Result<(), Stop> {
+fn whole_read(api: &mut Api, memo: &mut Memo, read: &mut Read, now: i64) -> Result<(), Stop> {
     let mut whole = match memo.whole.take() {
         Some(whole) => whole,
         // A whole read reads everything again: what the change logs left goes with it.
         None => {
             memo.customers_left.clear();
             memo.invoices_left.clear();
-            Whole { stage: CUSTOMERS.into(), began: now, since: since.to_string(), ..Whole::default() }
+            Whole { stage: CUSTOMERS.into(), began: now, ..Whole::default() }
         }
     };
-    if whole.since.is_empty() {
-        whole.since = since.to_string();
-    }
+    read.since = whole.since.clone();
     let mut listed: BTreeSet<String> = whole.listed.iter().cloned().collect();
     let mut pages = 0;
     let result = (|| -> Result<(), Stop> {
@@ -570,12 +576,14 @@ fn whole_read(api: &mut Api, memo: &mut Memo, read: &mut Read, since: &str, now:
             if limit == 0 {
                 return Err(Stop::Spent);
             }
-            let mut rules = vec![serde_json::json!({ "field": "date", "operator": "gteq", "value": whole.since })];
+            // An older version's read keeps its first day; every other reads the whole history.
+            let mut rules: Vec<Value> = if whole.since.is_empty() { Vec::new() } else { vec![serde_json::json!({ "field": "date", "operator": "gteq", "value": whole.since })] };
             if !whole.after.is_empty() {
                 let after = whole.after.parse::<u64>().map_err(|_| Stop::Changed(format!("/customer_invoices: an id that is not a number ({})", whole.after.chars().take(20).collect::<String>())))?;
                 rules.push(serde_json::json!({ "field": "id", "operator": "gt", "value": after }));
             }
-            let path = format!("/customer_invoices?limit={limit}&sort=id&include=invoice_lines&filter={}", url::encode(&Value::Array(rules).to_string()));
+            let filter = if rules.is_empty() { String::new() } else { format!("&filter={}", url::encode(&Value::Array(rules).to_string())) };
+            let path = format!("/customer_invoices?limit={limit}&sort=id&include=invoice_lines{filter}");
             let (items, next) = page(&api.get(&path)?, "/customer_invoices")?;
             let before = whole.after.clone();
             for value in &items {
@@ -603,6 +611,7 @@ fn whole_read(api: &mut Api, memo: &mut Memo, read: &mut Read, since: &str, now:
                 memo.customers_at = began.clone();
                 memo.invoices_at = began;
                 memo.whole_at = whole.began;
+                memo.history = whole.since.is_empty();
                 return Ok(());
             }
         }
