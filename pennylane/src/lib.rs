@@ -267,7 +267,7 @@ impl Api<'_> {
             429 => Err(Stop::Wait(retry_after(&answer).unwrap_or(WAIT))),
             status @ 400..=499 => Err(Stop::Rejected(format!("{step}: {status}{}", error_of(&answer.body)))),
             // The service down for a while: waited for, as long as it says, when it says.
-            status @ 500..=599 if retry_after(&answer).is_some() => Err(Stop::Wait(retry_after(&answer).unwrap_or(WAIT))),
+            500..=599 if retry_after(&answer).is_some() => Err(Stop::Wait(retry_after(&answer).unwrap_or(WAIT))),
             status => Err(Stop::Unreachable(format!("{step}: {status}{}", error_of(&answer.body)))),
         }
     }
@@ -378,7 +378,7 @@ impl Extension for Pennylane {
         let mut memo = Memo::read(call.memo.as_deref(), &kept.c);
         if memo.wait_until > now {
             host.log(&format!("refresh: Pennylane asked to wait; nothing asked before {}", ical::rfc3339(memo.wait_until)));
-            return Refreshed { reply: RefreshReply::default(), memo: None };
+            return Refreshed { reply: RefreshReply::default(), memo: None, ..Refreshed::default() };
         }
         memo.wait_until = 0;
         let mut api = Api { host, token: kept.t.clone(), company: kept.c.clone(), asked: 0, most: MOST_REQUESTS };
@@ -414,7 +414,7 @@ impl Extension for Pennylane {
                 gone: read.gone,
             });
         }
-        Refreshed { reply, memo: serde_json::to_string(&memo).ok() }
+        Refreshed { reply, memo: serde_json::to_string(&memo).ok(), ..Refreshed::default() }
     }
 }
 
