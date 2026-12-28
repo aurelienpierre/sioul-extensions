@@ -318,8 +318,8 @@ mod tests {
             })
         );
         // A set of contacts the reply names in `let_go` says so; the others say nothing of it.
-        let people = crate::ContactSet { id: "people".into(), name: "People".into(), people: vec![crate::Contact { id: "9990001".into(), name: "Octo Dev".into(), profiles: vec!["https://github.com/octo--dev".into()], ..crate::Contact::default() }] };
-        let clients = crate::ContactSet { id: "clients".into(), name: "Clients".into(), people: Vec::new() };
+        let people = crate::ContactSet { id: "people".into(), name: "People".into(), people: vec![crate::Contact { id: "9990001".into(), name: "Octo Dev".into(), profiles: vec!["https://github.com/octo--dev".into()], ..crate::Contact::default() }], ..crate::ContactSet::default() };
+        let clients = crate::ContactSet { id: "clients".into(), name: "Clients".into(), people: Vec::new(), ..crate::ContactSet::default() };
         let with = serde_json::to_value(Refreshed { reply: RefreshReply { contacts: vec![people, clients], ..RefreshReply::default() }, let_go: vec!["people".into()], ..Refreshed::default() }).unwrap();
         assert_eq!(with["contacts"][0], json!({ "id": "people", "name": "People", "let_go": true, "people": [{ "id": "9990001", "name": "Octo Dev", "profiles": ["https://github.com/octo--dev"] }] }));
         assert_eq!(with["contacts"][1].get("let_go"), None);

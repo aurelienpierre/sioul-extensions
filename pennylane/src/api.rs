@@ -97,7 +97,7 @@ pub fn customer(value: &Value) -> Option<Contact> {
         ids.push(PersonId { kind: kind.into(), value: registration });
     }
     let org = if given.is_empty() && family.is_empty() { String::new() } else { first(value, &["company_name"]) };
-    Contact { id, name, given, family, phones, emails, org, note: String::new(), addresses, ids }.bounded()
+    Contact { id, name, given, family, phones, emails, org, note: String::new(), addresses, ids, profiles: Vec::new() }.bounded()
 }
 
 /// A line of an invoice.
