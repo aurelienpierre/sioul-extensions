@@ -20,7 +20,8 @@
 //! 2. **One request**, the daily body battery reports
 //!    (`GET /wellness-service/wellness/bodyBattery/reports/daily`), for the
 //!    last 28 days on the first run on a device, then from two days back:
-//!    each day's series of `[instant, level]` and its charged and drained.
+//!    each day's series of `[instant, level]`, 48 pairs of points asked a day
+//!    ([`CHUNKS`]), and its charged and drained.
 //!    The end day is the day after today in UTC, so that a person ahead of
 //!    UTC gets their morning; a refusal of that day (400) asks again up to
 //!    today.
@@ -57,11 +58,16 @@ const REPORTS_PATH: &str = "/wellness-service/wellness/bodyBattery/reports/daily
 /// Garmin Connect's page that makes a Personal API key (the manifest's `make_token`).
 const MAKE_KEY: &str = "https://connect.garmin.com/app/settings/personalApiToken";
 /// How the extension names itself to Garmin.
-const AGENT: &str = "Sioul-extension-garmin/0.1.1";
+const AGENT: &str = "Sioul-extension-garmin/0.1.2";
 
 const DAY: i64 = 86_400;
 /// A token's life when Garmin does not say it.
 const TOKEN_LIFE: i64 = DAY;
+/// The pairs of points (the lowest and the highest) asked of each day, one
+/// each half hour: two points in a row are then less than `LONGEST_GAP`
+/// apart while the watch is worn. Unsaid, Garmin hands one pair or so for the
+/// whole day, on which no night ever reads as covered.
+const CHUNKS: i64 = 48;
 /// The days read on a device's first run.
 const FIRST_DAYS: i64 = 28;
 /// The days read back on the other runs.
@@ -91,10 +97,12 @@ struct Kept {
 }
 
 /// What the extension keeps between its runs on one device: that a first
-/// read was made, and until when nothing is asked (after a 429).
+/// read was made, and until when nothing is asked (after a 429). The first
+/// read is kept as `h`: 0.1.1 kept it as `f` after a read without `CHUNKS`,
+/// whose nights were all said uncovered, so its days are read once again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Memo {
-    #[serde(default)]
+    #[serde(default, rename = "h")]
     f: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     w: i64,
@@ -244,7 +252,7 @@ fn read(host: &mut dyn Host, kept: &mut Kept, memo: &Memo, now: i64) -> Result<V
     let from = day_text(today - if memo.f { BACK_DAYS } else { FIRST_DAYS - 1 });
     let mut until = today + 1;
     loop {
-        let url = format!("{API}{REPORTS_PATH}?startDate={from}&endDate={}", day_text(until));
+        let url = format!("{API}{REPORTS_PATH}?startDate={from}&endDate={}&chunks={CHUNKS}", day_text(until));
         match ask(host, Request::get(url).header("Authorization", &format!("Bearer {}", kept.t)).header("Accept", "application/json")) {
             Err(Stop::Refused(_)) if !fresh => {
                 // A token Garmin no longer takes: exchanged once again.
@@ -422,6 +430,21 @@ mod tests {
         days: Value,
     }
 
+    /// Days whose series keep the lowest and the highest point of each of `chunks` equal parts of the day.
+    fn cut(days: &Value, chunks: i64) -> Value {
+        let mut days = days.clone();
+        for day in days.as_array_mut().into_iter().flatten() {
+            let mut parts: std::collections::BTreeMap<i64, Vec<Value>> = Default::default();
+            for point in day["bodyBatteryValuesArray"].as_array().unwrap() {
+                parts.entry(point[0].as_i64().unwrap() / (DAY * 1000 / chunks)).or_default().push(point.clone());
+            }
+            let level = |p: &&Value| p[1].as_i64();
+            let kept: Vec<Value> = parts.values().flat_map(|part| [part.iter().min_by_key(level).unwrap().clone(), part.iter().max_by_key(level).unwrap().clone()]).collect();
+            day["bodyBatteryValuesArray"] = json!(kept);
+        }
+        days
+    }
+
     /// A stand-in at `NOW` that answers as Garmin would; the asks recorded.
     fn standin(garmin: Rc<RefCell<Service>>) -> StandIn {
         let mut s = StandIn::new(NOW);
@@ -446,7 +469,9 @@ mod tests {
                 return Answer::new(401, "{}");
             }
             let status = if g.report_status.is_empty() { 200 } else { g.report_status.remove(0) };
-            Answer::new(status, g.days.to_string())
+            // The series as Garmin cuts it: each day in `chunks` equal parts (one when unsaid), the lowest and the highest of each.
+            let chunks = request.url.split("chunks=").nth(1).and_then(|n| n.parse().ok()).unwrap_or(1);
+            Answer::new(status, cut(&g.days, chunks).to_string())
         });
         s
     }
@@ -501,7 +526,7 @@ mod tests {
         let reply = s.refresh::<Garmin>("en");
         assert!(reply["problem"].is_null(), "{reply}");
         assert_eq!(s.asked.len(), 1, "the token kept: one request");
-        assert!(s.asked[0].url.ends_with("startDate=2026-12-01&endDate=2026-12-29"), "{}", s.asked[0].url);
+        assert!(s.asked[0].url.ends_with("startDate=2026-12-01&endDate=2026-12-29&chunks=48"), "{}", s.asked[0].url);
         let readings = reply["readings"].as_array().unwrap();
         assert_eq!(readings.len(), 2);
         assert_eq!((readings[1]["day"].as_str(), readings[1]["morning"].as_u64(), readings[1]["lowest"].as_u64(), readings[1]["covered"].as_bool()), (Some("2026-12-28"), Some(38), Some(10), Some(true)));
@@ -519,6 +544,33 @@ mod tests {
         s.refresh::<Garmin>("fr");
         assert_eq!(s.asked.iter().filter(|r| r.url.contains(TOKEN_PATH)).count(), 1);
         assert!(!s.log_shows(KEY) && !s.log_shows(TOKEN));
+    }
+
+    /// A worn night reads as covered in the half-hour pairs asked for, a flat
+    /// one too, and never in the one pair a day Garmin gives when none is
+    /// asked; two hours without the watch are still seen. What 0.1.1 kept is
+    /// no first read: its days are read once again.
+    #[test]
+    fn a_worn_night_is_covered_in_the_points_asked_for() {
+        let start = NOW - 8 * 3600 - 1800;
+        let covered = |days: Value, chunks: i64| readings_of(&cut(&days, chunks), NOW)[0].covered;
+        let worn = json!([night("2026-12-28", start, 10, 38)]);
+        assert!(covered(worn.clone(), CHUNKS));
+        assert!(!covered(worn.clone(), 1), "one pair a day: what 0.1.1 read");
+        let level = |i: i64| if i < 96 { 38 } else { 39 };
+        let flat: Vec<Value> = (0..=96).map(|i| json!([(start + i * 300) * 1000, level(i)])).collect();
+        assert!(covered(json!([{ "date": "2026-12-28", "bodyBatteryValuesArray": flat }]), CHUNKS), "a level that does not move");
+        let mut off = worn.clone();
+        off[0]["bodyBatteryValuesArray"].as_array_mut().unwrap().drain(48..72);
+        assert!(!covered(off, CHUNKS), "two hours without the watch");
+        let mut s = standin(garmin(worn));
+        s.sign_in_with::<Garmin>("en", None, &[("token", KEY)]);
+        s.memo = Some(r#"{"f":true}"#.to_string());
+        s.asked.clear();
+        assert_eq!(s.refresh::<Garmin>("en")["readings"][0]["covered"], true);
+        assert!(s.asked[0].url.contains("startDate=2026-12-01"), "{}", s.asked[0].url);
+        s.refresh::<Garmin>("en");
+        assert!(s.asked[1].url.contains("startDate=2026-12-26"), "then two days back: {}", s.asked[1].url);
     }
 
     /// Out of bounds: Garmin's negative codes and levels past 100 left out; a
@@ -554,7 +606,7 @@ mod tests {
         s.asked.clear();
         let reply = s.refresh::<Garmin>("en");
         assert!(reply["problem"].is_null() && reply["readings"].as_array().is_some_and(|r| r.len() == 1), "{reply}");
-        assert!(s.asked[1].url.ends_with("endDate=2026-12-28"), "{}", s.asked[1].url);
+        assert!(s.asked[1].url.ends_with("endDate=2026-12-28&chunks=48"), "{}", s.asked[1].url);
         g.borrow_mut().report_status = vec![401, 401];
         let reply = s.refresh::<Garmin>("en");
         assert_eq!(reply["problem"]["kind"], "sign-in", "{reply}");
