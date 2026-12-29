@@ -478,8 +478,10 @@ fn two_hundred_files_wanted_again_leave_room_for_the_change_logs() {
         memo = reply["memo"].as_str().map(str::to_string).or(memo);
         let seen = fake.borrow().seen[before..].to_vec();
         assert!(seen.iter().any(|r| r.url.contains("/changelogs/customer_invoices?")), "refresh {n}: the change logs read");
+        // The invoices asked again by their numbers: a whole read's first page carries no filter.
         for request in seen.iter().filter(|r| r.url.contains("/customer_invoices?")) {
-            let filter: Value = serde_json::from_str(&url::query_value(&request.url, "filter").unwrap()).unwrap();
+            let Some(filter) = url::query_value(&request.url, "filter") else { continue };
+            let filter: Value = serde_json::from_str(&filter).unwrap();
             asked_again.extend(filter[0]["value"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()));
         }
         if asked_again.len() == 200 {
