@@ -4,7 +4,7 @@
 format = 1
 # Grows by one with each manifest published: Sioul refuses a lower one than
 # the last it accepted, so that an older manifest cannot be served again.
-serial = 8
+serial = 9
 
 [[extension]]
 id = "skolengo"
@@ -88,3 +88,23 @@ make_token = "https://github.com/settings/personal-access-tokens/new?name=Sioul&
 # Rust 1.99.0 at the commit that tags github-0.1.0.
 file = "https://github.com/aurelienpierre/sioul-extensions/releases/download/github-0.1.0/github-0.1.0.wasm"
 sha256 = "ec7320615e1b909e97c6c06251515d6235ef07dfb5230de9d246c107384bc0c2"
+
+[[extension]]
+id = "garmin"
+version = "0.1.0"
+interface = 1
+name = { en = "Garmin body battery (unofficial)", fr = "Body Battery Garmin (non officiel)" }
+about = { en = "Your Garmin watch's body battery, one reading a day: the morning's highest charge, what the night charged, what the day drained, and whether the watch covered the night. Read through Garmin's Personal API, Garmin's own way for a person to read their own data: you make a key on Garmin Connect's website and paste it here; Sioul never sees your Garmin password, and the key is kept in your device's keyring. Each device you give the key to reads the readings; they travel to your other devices with your health. Sioul shows the numbers on the Health page only, and may make a low morning a hazy or foggy day on the Tasks page, by Garmin's own zones, which you undo with one tap. A task reminds you to renew the key a week before its year ends. Read only: nothing is ever written to Garmin. Not Garmin's: an independent client of its Personal API.", fr = "Le Body Battery de votre montre Garmin, un relevé par jour : la charge la plus haute du matin, ce que la nuit a rechargé, ce que la journée a consommé, et si la montre a couvert la nuit. Lu par l’API personnelle de Garmin, la voie de Garmin pour qu’une personne lise ses propres données : vous créez une clé sur le site de Garmin Connect et la collez ici ; Sioul ne voit jamais votre mot de passe Garmin, et la clé est gardée dans le trousseau de votre appareil. Chaque appareil à qui vous donnez la clé lit les relevés ; ils voyagent vers vos autres appareils avec votre santé. Sioul montre les chiffres sur la page Santé seulement, et peut faire d’un matin bas une journée de brume ou de brouillard sur la page Tâches, selon les zones de Garmin, ce que vous annulez d’une touche. Une tâche vous rappelle de renouveler la clé une semaine avant la fin de son année. En lecture seule : rien n’est jamais écrit chez Garmin. Pas celle de Garmin : un client indépendant de son API personnelle." }
+brings = ["readings", "tasks"]
+hosts = ["personal.connectapi.garmin.com"]
+credentials = ["token"]
+methods = ["GET", "POST"]
+# Garmin Connect's page that makes a Personal API key, on garmin.com, the domain
+# personal.connectapi.garmin.com is under; Sioul's form opens it in the system's browser.
+make_token = "https://connect.garmin.com/app/settings/personalApiToken"
+file = "https://github.com/aurelienpierre/sioul-extensions/releases/download/garmin-0.1.0/garmin-0.1.0.wasm"
+sha256 = "e5cf89d1538ca19f2b21a482d26c3e7d55c9a02492c73f05532c28dbb51cb973"
+
+[extension.fields.token]
+label = { en = "Personal API key", fr = "Clé de l’API personnelle" }
+help = { en = "On Garmin Connect's website: Settings, then Personal API Key; choose one year, then copy the key it shows once.", fr = "Sur le site de Garmin Connect : Paramètres, puis Clé d’API personnelle ; choisissez un an, puis copiez la clé affichée une seule fois." }
