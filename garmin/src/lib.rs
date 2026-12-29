@@ -57,7 +57,7 @@ const REPORTS_PATH: &str = "/wellness-service/wellness/bodyBattery/reports/daily
 /// Garmin Connect's page that makes a Personal API key (the manifest's `make_token`).
 const MAKE_KEY: &str = "https://connect.garmin.com/app/settings/personalApiToken";
 /// How the extension names itself to Garmin.
-const AGENT: &str = "Sioul-extension-garmin/0.1.0";
+const AGENT: &str = "Sioul-extension-garmin/0.1.1";
 
 const DAY: i64 = 86_400;
 /// A token's life when Garmin does not say it.
@@ -191,7 +191,7 @@ fn keep(host: &mut dyn Host, kept: &Kept) -> Result<(), String> {
 
 /// A request to Garmin's API: its status, or why it stopped.
 fn ask(host: &mut dyn Host, request: Request) -> Result<sioul_extension::Answer, Stop> {
-    let request = request.header("User-Agent", AGENT).header("Accept", "application/json");
+    let request = request.header("User-Agent", AGENT);
     let path = request.url.split('?').next().unwrap_or("").to_string();
     match host.web(&request) {
         Ok(answer) if answer.status == 429 => Err(Stop::Busy),
@@ -201,9 +201,11 @@ fn ask(host: &mut dyn Host, request: Request) -> Result<sioul_extension::Answer,
     }
 }
 
-/// The key exchanged for an access token: the token and when it ends.
+/// The key exchanged for an access token: the token and when it ends. Garmin
+/// answers the token alone, as text: asked for JSON, it refuses (406), so any
+/// format is taken, as Garmin's own client does.
 fn exchange(host: &mut dyn Host, key: &str, now: i64) -> Result<(String, i64), Stop> {
-    let request = Request { method: "POST", url: format!("{API}{TOKEN_PATH}"), headers: Vec::new(), body: None }.header("Authorization", &format!("ApiKey {key}"));
+    let request = Request { method: "POST", url: format!("{API}{TOKEN_PATH}"), headers: Vec::new(), body: None }.header("Authorization", &format!("ApiKey {key}")).header("Accept", "*/*");
     let answer = ask(host, request)?;
     if answer.status != 200 {
         return Err(Stop::Unreachable(format!("{TOKEN_PATH}: Garmin answered {}", answer.status)));
@@ -243,7 +245,7 @@ fn read(host: &mut dyn Host, kept: &mut Kept, memo: &Memo, now: i64) -> Result<V
     let mut until = today + 1;
     loop {
         let url = format!("{API}{REPORTS_PATH}?startDate={from}&endDate={}", day_text(until));
-        match ask(host, Request::get(url).header("Authorization", &format!("Bearer {}", kept.t))) {
+        match ask(host, Request::get(url).header("Authorization", &format!("Bearer {}", kept.t)).header("Accept", "application/json")) {
             Err(Stop::Refused(_)) if !fresh => {
                 // A token Garmin no longer takes: exchanged once again.
                 let (token, ends) = exchange(host, &kept.k, now)?;
@@ -432,7 +434,12 @@ mod tests {
                 if auth != format!("ApiKey {KEY}") {
                     return Answer::new(401, "{}");
                 }
-                return Answer::new(g.token_status, json!({ "access_token": TOKEN, "expires_in": 86_400 }).to_string());
+                // Garmin's answer is the token alone, as text: JSON alone asked for is refused.
+                let accepts: Vec<&str> = request.headers.iter().filter(|(n, _)| n == "Accept").map(|(_, v)| v.as_str()).collect();
+                if accepts != ["*/*"] {
+                    return Answer::new(406, "{}");
+                }
+                return Answer::new(g.token_status, TOKEN);
             }
             assert!(request.url.contains(REPORTS_PATH) && request.method == "GET", "{}", request.url);
             if auth != format!("Bearer {TOKEN}") {
