@@ -4,7 +4,7 @@
 format = 1
 # Grows by one with each manifest published: Sioul refuses a lower one than
 # the last it accepted, so that an older manifest cannot be served again.
-serial = 11
+serial = 12
 
 [[extension]]
 id = "skolengo"
@@ -95,6 +95,8 @@ version = "0.1.1"
 interface = 1
 name = { en = "Garmin body battery (unofficial)", fr = "Body Battery Garmin (non officiel)" }
 about = { en = "Your Garmin watch's body battery, one reading a day: the morning's highest charge, what the night charged, what the day drained, and whether the watch covered the night. Read through Garmin's Personal API, Garmin's own way for a person to read their own data: you make a key on Garmin Connect's website and paste it here; Sioul never sees your Garmin password, and the key is kept in your device's keyring. Each device you give the key to reads the readings; they travel to your other devices with your health. Sioul shows the numbers on the Health page only, and may make a low morning a hazy or foggy day on the Tasks page, by Garmin's own zones, which you undo with one tap. A task reminds you to renew the key a week before its year ends. Read only: nothing is ever written to Garmin. Not Garmin's: an independent client of its Personal API.", fr = "Le Body Battery de votre montre Garmin, un relevé par jour : la charge la plus haute du matin, ce que la nuit a rechargé, ce que la journée a consommé, et si la montre a couvert la nuit. Lu par l’API personnelle de Garmin, la voie de Garmin pour qu’une personne lise ses propres données : vous créez une clé sur le site de Garmin Connect et la collez ici ; Sioul ne voit jamais votre mot de passe Garmin, et la clé est gardée dans le trousseau de votre appareil. Chaque appareil à qui vous donnez la clé lit les relevés ; ils voyagent vers vos autres appareils avec votre santé. Sioul montre les chiffres sur la page Santé seulement, et peut faire d’un matin bas une journée de brume ou de brouillard sur la page Tâches, selon les zones de Garmin, ce que vous annulez d’une touche. Une tâche vous rappelle de renouveler la clé une semaine avant la fin de son année. En lecture seule : rien n’est jamais écrit chez Garmin. Pas celle de Garmin : un client indépendant de son API personnelle." }
+# What its tasks are, for a Sioul that reads it (0.7.0); an older one passes it over.
+tasks_are = { en = "It brings one task: a reminder to renew your Garmin key, a week before its year ends.", fr = "Elle apporte une seule tâche : un rappel de renouveler votre clé Garmin, une semaine avant la fin de son année." }
 brings = ["readings", "tasks"]
 hosts = ["personal.connectapi.garmin.com"]
 credentials = ["token"]
