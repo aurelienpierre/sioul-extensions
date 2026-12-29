@@ -13,12 +13,12 @@ brings = ["readings", "tasks"]
 hosts = ["personal.connectapi.garmin.com"]
 credentials = ["token"]
 methods = ["GET", "POST"]
-# Garmin Connect's page that makes a Personal API key, on garmin.com, the domain
-# personal.connectapi.garmin.com is under; Sioul's form opens it in the system's browser.
-make_token = "https://connect.garmin.com/app/settings/personalApiToken"
+# No make_token yet: Garmin Connect's page that makes the key is on connect.garmin.com,
+# which is neither one of the hosts nor a domain one of them is under, and a Sioul before
+# 0.7.0 leaves out an entry that names such a page. The field's help says the address.
 file = "https://github.com/aurelienpierre/sioul-extensions/releases/download/garmin-0.1.0/garmin-0.1.0.wasm"
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
 [extension.fields.token]
 label = { en = "Personal API key", fr = "Clé de l’API personnelle" }
-help = { en = "On Garmin Connect's website: Settings, then Personal API Key; choose one year, then copy the key it shows once.", fr = "Sur le site de Garmin Connect : Paramètres, puis Clé d’API personnelle ; choisissez un an, puis copiez la clé affichée une seule fois." }
+help = { en = "On Garmin Connect's website, at connect.garmin.com/app/settings/personalApiToken (Settings, then Personal API Key): choose one year, then copy the key it shows once.", fr = "Sur le site de Garmin Connect, à l’adresse connect.garmin.com/app/settings/personalApiToken (Paramètres, puis Clé d’API personnelle) : choisissez un an, puis copiez la clé affichée une seule fois." }

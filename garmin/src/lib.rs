@@ -449,14 +449,17 @@ mod tests {
     }
 
     /// The manifest's entry: readings and the key's task, Garmin's one host,
-    /// the key as a token Garmin's page makes, GET and POST (the token's exchange).
+    /// the key as a token whose page the help names, GET and POST (the token's exchange).
     #[test]
     fn the_entry_asks_for_the_key_alone() {
         let entry = entry();
         assert_eq!(manifest_list(&entry, "brings"), ["readings", "tasks"]);
         assert_eq!(manifest_list(&entry, "hosts"), ["personal.connectapi.garmin.com"]);
         assert_eq!(manifest_list(&entry, "credentials"), ["token"]);
-        assert_eq!(manifest_text(&entry, "make_token").as_deref(), Some(MAKE_KEY));
+        // Garmin's page that makes the key is on another of its hosts: a Sioul before 0.7.0
+        // leaves out an entry whose make_token names it, so the field's help says the address.
+        assert_eq!(manifest_text(&entry, "make_token"), None);
+        assert!(entry.matches(MAKE_KEY.trim_start_matches("https://")).count() == 2, "in English and in French");
         assert_eq!(manifest_list(&entry, "methods"), ["GET", "POST"]);
     }
 
