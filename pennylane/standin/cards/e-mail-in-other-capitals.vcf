@@ -1,0 +1,7 @@
+BEGIN:VCARD
+VERSION:3.0
+UID:standin-e-mail-in-other-capitals
+N:Exemple;Basile;;;
+FN:Basile Exemple
+EMAIL;TYPE=INTERNET:basile.exemple@courrier.example
+END:VCARD

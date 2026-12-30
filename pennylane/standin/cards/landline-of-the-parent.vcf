@@ -1,0 +1,7 @@
+BEGIN:VCARD
+VERSION:3.0
+UID:standin-landline-of-the-parent
+N:Exemple;Diane;;;
+FN:Diane Exemple
+TEL;TYPE=HOME:01 99 00 55 55
+END:VCARD

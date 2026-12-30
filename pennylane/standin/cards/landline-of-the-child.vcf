@@ -1,0 +1,7 @@
+BEGIN:VCARD
+VERSION:3.0
+UID:standin-landline-of-the-child
+N:Exemple;Élie;;;
+FN:Élie Exemple
+TEL;TYPE=HOME:01 99 00 55 55
+END:VCARD

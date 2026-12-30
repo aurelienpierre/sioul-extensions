@@ -1,0 +1,7 @@
+BEGIN:VCARD
+VERSION:3.0
+UID:standin-phone-written-otherwise
+N:Exemple;Ada;;;
+FN:Ada Exemple
+TEL;TYPE=CELL:+33 1 99 00 12 34
+END:VCARD

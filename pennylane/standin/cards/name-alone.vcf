@@ -1,0 +1,7 @@
+BEGIN:VCARD
+VERSION:3.0
+UID:standin-name-alone
+N:Exemple;Camille;;;
+FN:Camille Exemple
+TEL;TYPE=CELL:06 39 98 77 77
+END:VCARD
