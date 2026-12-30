@@ -490,11 +490,13 @@ fn a_rate_limit_ends_the_refresh_cleanly() {
     assert_eq!(reply["contacts"][0]["people"].as_array().unwrap().len(), 2, "the customers read are handed");
     let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
     assert_eq!(memo["wait_until"], NOW + 30);
+    assert_eq!(reply["more"], true, "a short wait: the rest a minute later, not three hours");
     let asked = fake.borrow().seen.len();
     host.now = NOW + 10;
     let waiting = refresh(&mut host, reply["memo"].as_str(), &[]);
     assert_eq!(fake.borrow().seen.len(), asked, "nothing asked while it waits");
     assert!(waiting.get("memo").is_none(), "the memo kept as it was");
+    assert_eq!(waiting["more"], true, "still a minute later");
     fake.borrow_mut().instead.clear();
     host.now = NOW + 40;
     let after = refresh(&mut host, reply["memo"].as_str(), &[]);
@@ -1059,6 +1061,7 @@ fn a_429_or_a_service_down_waits_as_it_says() {
     assert!(reply["problem"].is_null(), "{reply}");
     let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
     assert_eq!(memo["wait_until"], NOW + 120);
+    assert!(reply["more"].as_bool() != Some(true), "a longer wait: the ordinary rhythm");
     let fake = Rc::new(RefCell::new(Fake::company()));
     fake.borrow_mut().instead.push(("/customer_invoices".into(), 503, "{}".into(), Vec::new()));
     let reply = refresh(&mut signed_in(&fake, ""), None, &[]);

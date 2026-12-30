@@ -16,7 +16,9 @@ hosts = ["app.pennylane.com"]
 credentials = ["token", "username"]
 methods = ["GET"]
 make_token = "https://app.pennylane.com/"
-pace = { requests = 25, seconds = 5 }
+# Pennylane lets 25 through in 5 seconds; one fewer here: up to Sioul 0.7.1 the pace is counted from
+# each request's sending, and the 26th reached the service a few milliseconds within the 5 seconds.
+pace = { requests = 24, seconds = 5 }
 file = "https://github.com/aurelienpierre/sioul-extensions/releases/download/pennylane-0.1.0/pennylane-0.1.0.wasm"
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 

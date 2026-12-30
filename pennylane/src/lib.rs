@@ -45,9 +45,10 @@
 //!   its customer, its PDF's link fetched by Sioul's host itself (the link
 //!   lasts 30 minutes). A draft has no file.
 //! - **Its pace**: Pennylane lets a token ask 25 times in 5 seconds; Sioul's
-//!   host paces the requests (the manifest's `pace`), and a refresh asks 90
-//!   at most. A `429` ends the refresh where it stands, kept in the memo with
-//!   the time to wait; nothing is asked before then.
+//!   host paces the requests (the manifest's `pace`, one fewer), and a refresh
+//!   asks 90 at most. A `429` ends the refresh where it stands, kept in the
+//!   memo with the time to wait; nothing is asked before then, and after a
+//!   wait of a minute at most the reading goes on at Sioul's next minute.
 //!
 //! No real company, customer, invoice nor token appears in this code or its
 //! tests: Pennylane's API address is the only real string, and it is public.
@@ -110,6 +111,8 @@ const WHOLE_AGAIN: i64 = RETAINED - 86_400;
 const MOST_LISTED: usize = 4_000;
 /// The ids asked at once by a filter `in`.
 const AT_ONCE: usize = 100;
+/// A wait this short is over when Sioul runs again for `more`, a minute later.
+const SOON: i64 = 60;
 /// When Pennylane says to wait and does not say how long.
 const WAIT: i64 = 60;
 /// The sets' ids.
@@ -447,7 +450,7 @@ impl Extension for Pennylane {
         let mut memo = Memo::read(call.memo.as_deref(), &kept.c);
         if memo.wait_until > now {
             host.log(&format!("refresh: Pennylane asked to wait; nothing asked before {}", ical::rfc3339(memo.wait_until)));
-            return Refreshed { reply: RefreshReply::default(), memo: None, ..Refreshed::default() };
+            return Refreshed { reply: RefreshReply { more: memo.wait_until - now <= SOON, ..RefreshReply::default() }, memo: None, ..Refreshed::default() };
         }
         memo.wait_until = 0;
         let mut api = Api { host, token: kept.t.clone(), company: kept.c.clone(), asked: 0, most: MOST_REQUESTS };
@@ -460,7 +463,9 @@ impl Extension for Pennylane {
             Some(Stop::Wait(seconds)) => {
                 memo.wait_until = now + seconds;
                 api.host.log(&format!("refresh: Pennylane asked to wait {seconds} s; what was read is handed, the rest at a later refresh"));
-                (None, false)
+                // A short wait is over by Sioul's next minute: a first reading cut by it goes on then,
+                // not three hours later.
+                (None, *seconds <= SOON)
             }
             Some(other) => (Some(problem_of(other)), false),
         };
