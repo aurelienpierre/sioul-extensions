@@ -123,15 +123,23 @@ def first(requests):
     check("the first page of the whole history is asked once", sum(1 for r in calls if r["query"].get("sort") == "id" and "filter" not in r), 1)
     found = the_books(False)
     invoices, customers, _ = company(False)
-    contacts = {name: agent(("search_contacts", {"query": name}))[0] for name in ("Ada Exemple", "Basile Exemple", "Camille Exemple", "Diane Exemple", "Élie Exemple")}
+    names = ("Ada Exemple", "Basile Exemple", "Camille Exemple", "Diane Exemple", "Élie Exemple")
+    contacts = dict(zip(names, agent(*(("search_contacts", {"query": name}) for name in names))))
     for name, cards, why in (("Ada Exemple", 1, "the number written another way"), ("Basile Exemple", 1, "the address in other capitals"), ("Camille Exemple", 2, "a name alone binds nothing"),
-                             ("Diane Exemple", 2, "a landline two cards share binds neither"), ("Élie Exemple", 2, "the same")):
+                             ("Diane Exemple", 1, "a landline two cards share binds the namesake"), ("Élie Exemple", 1, "the same")):
         well, data, said = contacts[name]
-        check(f"{name}: {cards} card(s), {why}", said.count(name) if well else said[:200], cards)
+        check(f"{name}: {cards} card(s), {why}", sum(1 for one in data["contacts"] if one["name"] == name) if well else said[:200], cards)
     (well, data, said), = agent(("clients", {}))
     clients = data.get("clients", [])
-    names = {one.get("name", "") for one in clients}
-    check("each customer is a client", sorted(one["name"] for one in customers.values() if one["name"] not in names)[:5] if well else said[:200], [])
+    # A client with a card carries its card, whose name is its own; one without has its name written.
+    uid = lambda address: address.removeprefix("urn:uuid:").rsplit("/", 1)[-1].casefold()
+    named = {name for one in clients for name in (one["fields"]["name"], (one["fields"]["billing"] or {}).get("name", ""))}
+    held = {uid(card) for one in clients for card in one["fields"]["cards"]}
+    others = sorted({one["name"] for one in customers.values()} - named)
+    by_card = agent(*(("search_contacts", {"query": name}) for name in others)) if others else []
+    lost = [name for name, (_, data, _) in zip(others, by_card) if not any(uid(one["uri"]) in held for one in data.get("contacts", []) if one["name"] == name)]
+    check("a client for each customer", len(clients) if well else said[:200], len(customers))
+    check("each customer is a client", lost[:5] if well else said[:200], [])
     tied = [one for one in found.values() if one["client"]["tie"] in ("hand", "found") or one["client"]["items"]]
     check("each invoice finds its client", (len(tied), bool(found)), (len(found), True))
     nothing_leaks()

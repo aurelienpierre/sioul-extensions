@@ -9,6 +9,11 @@ server = ["python3", "server.py", "--host", "192.88.99.10", "--port", "443", "--
 secret = '{"t":"standin-company-token"}'
 check = ["python3", "check.py"]
 contacts = { set = "customers", cards = "cards" }
+# The person's settings the trial needs: the country of numbers written without one, as cards/ has one of each.
+settings = """
+[contacts]
+region = "FR"
+"""
 
 # The whole history, over several refreshes a minute apart, then its PDFs.
 [[step]]

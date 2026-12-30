@@ -53,7 +53,7 @@ def customers():
         person(1003, "Basile", "Exemple", emails=["Basile.Exemple@Courrier.example"]),
         # A card has this name and nothing else in common: never bound by the name alone.
         person(1004, "Camille", "Exemple", phone="06 39 98 10 04", emails=["camille@autre.example"]),
-        # A parent and a child behind one landline: it says neither.
+        # A parent and a child behind one landline, a card each: the number alone would say neither, the name with it does.
         person(1005, "Diane", "Exemple", phone="01 99 00 55 55"),
         person(1006, "Élie", "Exemple", phone="01 99 00 55 55"),
         # Nothing to be reached by.
