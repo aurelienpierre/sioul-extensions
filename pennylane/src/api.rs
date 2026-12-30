@@ -6,12 +6,14 @@
 //! answer; an amount that is not a decimal string Sioul reads is left out.
 //!
 //! The shapes are those of Pennylane's v2 company API reference (read 14
-//! December 2026): lists `{items, has_more, next_cursor}`, customers of two
+//! and 29 December 2026): lists `{items, has_more, next_cursor}`, customers of two
 //! kinds (`company`, `individual`), invoices with `invoice_number`,
 //! `status`, `date`, `deadline`, amounts as strings, `customer {id}`,
-//! `public_file_url`, `invoice_lines` (with `include=invoice_lines`). What the
-//! reference leaves open (a field's exact name in an answer) is read under
-//! each name it may take, and checked in the company's sandbox before use.
+//! `public_file_url`; their lines beside the list when it is asked with
+//! `include=invoice_lines` (`included.invoice_lines`, by invoice, twenty at
+//! most each), else by their own path. What the reference leaves open (a
+//! field's exact name in an answer) is read under each name it may take, and
+//! checked with a real account before use.
 
 use serde_json::Value;
 use sioul_extension::{Contact, Invoice, InvoiceFile, InvoiceLine, PersonId, PostalAddress, decimal};
@@ -118,17 +120,44 @@ fn line(value: &Value) -> InvoiceLine {
     }
 }
 
-/// The lines an invoice carries: its `invoice_lines` list when the answer
-/// holds them (`include=invoice_lines`); none when it holds only their link.
-pub fn lines_of(value: &Value) -> Option<Vec<InvoiceLine>> {
-    let lines = &value["invoice_lines"];
-    let listed = lines.as_array().or_else(|| lines["items"].as_array())?;
-    Some(listed.iter().map(line).collect())
+/// Lines in the order of the invoice's PDF: by section, then by their place
+/// in it (`section_rank`, `rank`), as Pennylane's reference says to sort
+/// them; as they came where neither is said.
+pub fn lines(values: &[Value]) -> Vec<InvoiceLine> {
+    let mut ordered: Vec<&Value> = values.iter().collect();
+    let place = |line: &Value, name: &str| line[name].as_i64().unwrap_or(i64::MAX);
+    ordered.sort_by_key(|line| (place(line, "section_rank"), place(line, "rank")));
+    ordered.into_iter().map(line).collect()
 }
 
-/// Lines from a list's answer (`GET /customer_invoices/{id}/invoice_lines`).
-pub fn lines_page(value: &Value) -> Vec<InvoiceLine> {
-    value["items"].as_array().map(|all| all.iter().map(line).collect()).unwrap_or_default()
+/// The lines an invoice carries: its `invoice_lines` list when it holds
+/// them, whole; none when it holds only their link, or the first of them
+/// (`has_more`).
+pub fn lines_of(value: &Value) -> Option<Vec<InvoiceLine>> {
+    let held = &value["invoice_lines"];
+    if held["has_more"].as_bool() == Some(true) {
+        return None;
+    }
+    held.as_array().or_else(|| held["items"].as_array()).map(|all| lines(all))
+}
+
+/// The invoices of a list's answer, each with its lines put back in it where
+/// the answer holds them beside the list (`included.invoice_lines`, an
+/// object by the invoice's id: `{items, has_more, next_url}`). An invoice the
+/// answer says nothing of, or whose lines it holds in part, keeps their link
+/// alone (`lines_of`): they are asked by its own path.
+pub fn with_lines(items: Vec<Value>, answer: &Value) -> Vec<Value> {
+    let beside = &answer["included"]["invoice_lines"];
+    items
+        .into_iter()
+        .map(|mut item| {
+            let held = &beside[id(&item).as_str()];
+            if held["items"].is_array() {
+                item["invoice_lines"] = held.clone();
+            }
+            item
+        })
+        .collect()
 }
 
 /// A customer invoice of Pennylane as an invoice for Sioul: its number (none
@@ -259,6 +288,14 @@ mod tests {
         // An amount Sioul would not read is left out, never the invoice.
         assert_eq!(invoice(&json!({ "id": 1004, "currency_amount": 1.2e30 })).unwrap().total, "");
         assert!(!holds_lines(&json!({ "invoice_lines": { "url": "https://app.pennylane.com/x" } })));
+        // The lines beside the list, by invoice: put back in it when they are whole; in the PDF's order.
+        let list = json!({ "items": [{ "id": 1 }, { "id": 2 }, { "id": 3 }], "included": { "invoice_lines": {
+            "1": { "items": [{ "label": "last", "section_rank": 2, "rank": 0 }, { "label": "second", "section_rank": 1, "rank": 1 }, { "label": "first", "section_rank": 1, "rank": 0 }], "has_more": false, "next_url": null },
+            "2": { "items": [{ "label": "one of many" }], "has_more": true, "next_url": "https://app.pennylane.com/x" } } } });
+        let held = with_lines(list["items"].as_array().unwrap().clone(), &list);
+        assert_eq!(lines_of(&held[0]).unwrap().iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), ["first", "second", "last"]);
+        assert!(!holds_lines(&held[1]) && !holds_lines(&held[2]), "in part, or not said: asked by their own path");
+        assert_eq!(with_lines(vec![json!({ "id": 1 })], &json!({ "items": [] })), vec![json!({ "id": 1 })], "nothing beside the list");
         // Another currency: never the euros' `amount` for its total, and what is left (no currency said) not read.
         let dollars = invoice(&json!({ "id": 1005, "status": "upcoming", "currency": "USD", "amount": "92.50", "remaining_amount_with_tax": "92.50" })).unwrap();
         assert_eq!((dollars.total.as_str(), dollars.left.as_str(), dollars.currency.as_str()), ("", "", "USD"));

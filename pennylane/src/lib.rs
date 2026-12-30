@@ -5,15 +5,19 @@
 //!
 //! - **The sign-in** is an API token the person makes in Pennylane (Settings
 //!   ▸ Connectivity ▸ Developers, "Read only") and pastes into Sioul's form
-//!   (`credentials = ["token"]`). The extension checks it (`GET /me`): its
-//!   scopes must read customer invoices and customers. A token of an
-//!   accounting firm reaches several companies: the extension asks which one
-//!   (`choose`, from `GET /companies`), and sends that company's id with
-//!   every request (`X-Company-Id`). The token and the company are kept in
+//!   (`credentials = ["token", "username"]`). The extension checks it (`GET
+//!   /me`): its scopes, where they are said in a form it knows, must read
+//!   customer invoices and customers. A token of an accounting firm is tied
+//!   to no company: the form's second field, left empty otherwise, takes the
+//!   company's number, sent with every request (`X-Company-Id`). Without it,
+//!   such a token is said for what it is, and the number asked for; the
+//!   reference names no list of companies, so `GET /companies` is tried then
+//!   as a courtesy alone (`choose`). The token and the company are kept in
 //!   the device's keyring, never in a file or a log.
 //! - **What it reads**, by GET alone: the customers (`/customers`) and the
-//!   customer invoices (`/customer_invoices`, their lines with
-//!   `include=invoice_lines`, the days of the payments matched to a paid one),
+//!   customer invoices (`/customer_invoices`, their lines beside the list with
+//!   `include=invoice_lines`, or by their own path when there are more than it
+//!   holds, the days of the payments matched to a paid one),
 //!   the whole history, with no day's filter (a practitioner's invoices are
 //!   also their list of clients). The first read, and one each four weeks
 //!   (how long Pennylane keeps its change logs), is whole, paged over several
@@ -278,9 +282,11 @@ fn retry_after(answer: &sioul_extension::Answer) -> Option<i64> {
     answer.header("retry-after").and_then(|s| s.trim().parse::<i64>().ok()).filter(|s| *s > 0)
 }
 
-/// Pennylane's own error words, short, never a value: its `error` or `message`.
+/// Pennylane's own error words, short, never a value: its `message`, which
+/// says which scope is missing, else its `error`, a code.
 fn error_of(body: &str) -> String {
-    let said = serde_json::from_str::<Value>(body).ok().map(|v| api::text(&v["error"])).filter(|e| !e.is_empty()).or_else(|| serde_json::from_str::<Value>(body).ok().map(|v| api::text(&v["message"]))).unwrap_or_default();
+    let body: Value = serde_json::from_str(body).unwrap_or_default();
+    let said = Some(api::text(&body["message"])).filter(|m| !m.is_empty()).unwrap_or_else(|| api::text(&body["error"]));
     let said: String = said.chars().filter(|c| !c.is_control()).take(120).collect();
     if said.is_empty() { String::new() } else { format!(" ({said})") }
 }
@@ -313,6 +319,28 @@ fn filter(field: &str, operator: &str, value: Value) -> String {
 /// The scopes a token must hold to be read: customer invoices and customers.
 const NEEDED: [&str; 2] = ["customer_invoices", "customers"];
 
+/// The scopes of `NEEDED` a token lacks, by what `/me` says of it: a bare
+/// name (`customers`, as the schema of `/me` has it) or one with its right
+/// (`customers:readonly`, `customers:all`, as the scopes' page has it) both
+/// read. Said in a form that is neither, or saying nothing of either right
+/// nor name known here, nothing is refused: the first request's 403 tells.
+fn missing(scopes: &Value) -> Vec<&'static str> {
+    let held: Vec<String> = scopes.as_array().map(|all| all.iter().map(api::text).collect()).unwrap_or_default();
+    let parts = |scope: &str| scope.split_once(':').map_or((scope.to_string(), String::new()), |(name, right)| (name.to_string(), right.to_string()));
+    let known = |scope: &String| {
+        let (name, right) = parts(scope);
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_') && matches!(right.as_str(), "" | "readonly" | "all")
+    };
+    let speaks = held.iter().any(|scope| scope.contains(':') || NEEDED.contains(&scope.as_str()));
+    if !speaks || !held.iter().all(known) {
+        return Vec::new();
+    }
+    NEEDED.into_iter().filter(|needed| !held.iter().any(|scope| parts(scope).0 == *needed)).collect()
+}
+
+/// What a firm's token without its company's number is told.
+const FIRM: &str = "the token seems to be an accounting firm's, which reaches several companies: give the company's number too, in the form's second field";
+
 impl Extension for Pennylane {
     fn sign_in(host: &mut dyn Host, call: &Call) -> SignInReply {
         let typed = call.credentials.as_ref().and_then(|c| c.token.clone()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
@@ -322,26 +350,40 @@ impl Extension for Pennylane {
             return SignInReply::Problem(Problem::new(ProblemKind::SignIn, "the form: no token was given"));
         };
         host.hide(&[&token]);
-        let mut api = Api { host, token: token.clone(), company: call.choice.clone().unwrap_or_default(), asked: 0, most: MOST_REQUESTS };
+        // The company's number, for a firm's token: digits, whatever spaces they are pasted with.
+        let number: String = call.credentials.as_ref().and_then(|c| c.username.as_deref()).unwrap_or_default().chars().filter(|c| !c.is_whitespace()).collect();
+        if !number.chars().all(|c| c.is_ascii_digit()) {
+            return SignInReply::Problem(Problem::new(ProblemKind::Refused, "the form: the company's number is made of digits alone (leave it empty for a company's own token)"));
+        }
+        let company = call.choice.clone().unwrap_or(number);
+        let mut api = Api { host, token: token.clone(), company: company.clone(), asked: 0, most: MOST_REQUESTS };
         let me = match api.get("/me") {
             Ok(me) => me,
+            Err(Stop::Refused(why) | Stop::Rejected(why)) if !company.is_empty() => return SignInReply::Problem(Problem::new(ProblemKind::Refused, format!("{why}: the token does not reach the company of this number"))),
+            // Refused, but not the token itself (401): what a firm's token gets without a company is not written.
+            Err(Stop::Refused(why) | Stop::Rejected(why)) => {
+                api.host.log(&format!("sign-in: {why}"));
+                Value::Null
+            }
             Err(stop) => return SignInReply::Problem(problem_of(&stop)),
         };
         // The scopes, when /me says them: reading customer invoices and customers.
-        if let Some(scopes) = me["scopes"].as_array() {
-            let held: Vec<String> = scopes.iter().map(api::text).collect();
-            let missing: Vec<&str> = NEEDED.iter().copied().filter(|n| !held.iter().any(|h| h == &format!("{n}:readonly") || h == &format!("{n}:all"))).collect();
-            if !missing.is_empty() {
-                return SignInReply::Problem(Problem::new(ProblemKind::Refused, format!("/me: the token does not read {} (make it again with them, read only)", missing.join(" nor "))));
-            }
+        let lacking = missing(&me["scopes"]);
+        if !lacking.is_empty() {
+            return SignInReply::Problem(Problem::new(ProblemKind::Refused, format!("/me: the token does not read {} (make it again with them, read only)", lacking.join(" nor "))));
         }
-        // A firm's token reaches several companies: which one, asked once.
-        if call.choice.is_none() && me["company"].is_null() {
+        // A company's own token, given a number all the same: Pennylane passes the number over, and it is not kept.
+        let bound = api::id(&me["company"]);
+        if !bound.is_empty() && bound != company {
+            api.company.clear();
+        }
+        // A firm's token without its company's number: Pennylane names no list of companies, asked all the same.
+        if company.is_empty() && bound.is_empty() {
             match api.get("/companies") {
                 Ok(listed) => {
                     let choices: Vec<Choice> = page(&listed, "/companies").map(|p| p.0).unwrap_or_default().iter().filter_map(|c| Some(Choice { id: api::id(c), name: api::text(&c["name"]) }).filter(|c| !c.id.is_empty() && !c.name.is_empty())).collect();
                     match choices.len() {
-                        0 => {}
+                        0 => return SignInReply::Problem(Problem::new(ProblemKind::Refused, FIRM)),
                         1 => api.company = choices[0].id.clone(),
                         _ => {
                             let pending = serde_json::to_string(&Kept { t: token, c: String::new() }).unwrap_or_default();
@@ -352,8 +394,7 @@ impl Extension for Pennylane {
                         }
                     }
                 }
-                // A company's own token reaches no list of companies: it is the company's.
-                Err(Stop::Refused(_)) | Err(Stop::Unreachable(_)) | Err(Stop::Rejected(_)) => {}
+                Err(Stop::Refused(_) | Stop::Rejected(_)) => return SignInReply::Problem(Problem::new(ProblemKind::Refused, FIRM)),
                 Err(stop) => return SignInReply::Problem(problem_of(&stop)),
             }
         }
@@ -584,7 +625,9 @@ fn whole_read(api: &mut Api, memo: &mut Memo, read: &mut Read, now: i64) -> Resu
             }
             let filter = if rules.is_empty() { String::new() } else { format!("&filter={}", url::encode(&Value::Array(rules).to_string())) };
             let path = format!("/customer_invoices?limit={limit}&sort=id&include=invoice_lines{filter}");
-            let (items, next) = page(&api.get(&path)?, "/customer_invoices")?;
+            let answer = api.get(&path)?;
+            let (items, next) = page(&answer, "/customer_invoices")?;
+            let items = api::with_lines(items, &answer);
             let before = whole.after.clone();
             for value in &items {
                 let Some(invoice) = complete(api, value, &mut memo.details, now)? else { continue };
@@ -645,9 +688,10 @@ fn complete(api: &mut Api, value: &Value, details: &mut BTreeMap<String, i64>, n
     }
     let mut refused = false;
     if lines {
-        match api.get(&format!("/customer_invoices/{}/invoice_lines?limit={PAGE}", invoice.id)) {
-            Ok(answer) => invoice.lines = api::lines_page(&answer),
-            Err(Stop::Rejected(_) | Stop::Refused(_)) => refused = true,
+        match lines_apart(api, &invoice.id) {
+            Ok(lines) => invoice.lines = lines,
+            // Another shape too: this invoice's alone, never lines kept in part as if they were all.
+            Err(Stop::Rejected(_) | Stop::Refused(_) | Stop::Changed(_)) => refused = true,
             Err(stop) => return Err(stop),
         }
     }
@@ -671,6 +715,27 @@ fn complete(api: &mut Api, value: &Value, details: &mut BTreeMap<String, i64>, n
     Ok(Some(invoice))
 }
 
+/// An invoice's lines by their own path, a hundred a page, to its last page
+/// or to as many as Sioul takes (`MOST_INVOICE_LINES`).
+fn lines_apart(api: &mut Api, id: &str) -> Result<Vec<sioul_extension::InvoiceLine>, Stop> {
+    let path = format!("/customer_invoices/{id}/invoice_lines?limit={PAGE}&sort=id");
+    let mut all: Vec<Value> = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let asked = if cursor.is_empty() { path.clone() } else { format!("{path}&cursor={}", url::encode(&cursor)) };
+        let (items, next) = page(&api.get(&asked)?, "/customer_invoices/…/invoice_lines")?;
+        all.extend(items);
+        match next {
+            Some(next) if all.len() < sioul_extension::MOST_INVOICE_LINES => cursor = next,
+            _ => {
+                let mut lines = api::lines(&all);
+                lines.truncate(sioul_extension::MOST_INVOICE_LINES);
+                return Ok(lines);
+            }
+        }
+    }
+}
+
 /// The invoices of `ids` read again, as many at once as the requests left
 /// can complete; how many ids were asked (from the first). Stops when the
 /// requests are spent.
@@ -682,7 +747,8 @@ fn invoices_of(api: &mut Api, read: &mut Read, ids: &[String], details: &mut BTr
     let numbers: Vec<Value> = ids[..take].iter().filter_map(|id| id.parse::<u64>().ok()).map(Value::from).collect();
     if !numbers.is_empty() {
         let path = format!("/customer_invoices?limit={PAGE}&include=invoice_lines&filter={}", filter("id", "in", Value::Array(numbers)));
-        for value in page(&api.get(&path)?, "/customer_invoices")?.0 {
+        let answer = api.get(&path)?;
+        for value in api::with_lines(page(&answer, "/customer_invoices")?.0, &answer) {
             if let Some(invoice) = complete(api, &value, details, now)? {
                 read.add_invoice(invoice);
             }

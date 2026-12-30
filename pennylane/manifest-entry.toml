@@ -1,0 +1,29 @@
+# The manifest entry this extension takes once released (README.md, "A release"):
+# copied into ../manifest.toml at the next serial with the file and the SHA-256
+# that tools/build.sh prints for the commit that tags pennylane-0.1.0. Not in
+# the manifest before then: Sioul would offer an entry whose file does not
+# exist. tools/trial-manifest.sh makes a manifest for a trial from it.
+
+[[extension]]
+id = "pennylane"
+version = "0.1.0"
+interface = 1
+name = { en = "Pennylane invoices (unofficial)", fr = "Factures Pennylane (non officiel)" }
+summary = { en = "The customer invoices and the customers of your Pennylane company, read only.", fr = "Les factures clients et les clients de votre entreprise sur Pennylane, en lecture seule." }
+about = { en = "The customer invoices of your Pennylane company, the whole history, each with its number, its state, its amounts, its lines, the days its payments came and its PDF, shown in Budgets, Invoices; and your customers, as clients among your contacts, never their bank details. Read through Pennylane's own public API with a token you make there and paste here, kept in your device's keyring. The first reading takes several minutes on a long history; then only what changed is read. Read only: nothing is ever written to Pennylane. Not Pennylane's: an independent client of its public API.", fr = "Les factures clients de votre entreprise sur Pennylane, tout l’historique, chacune avec son numéro, son état, ses montants, ses lignes, les jours de ses paiements et son PDF, dans Budgets, Factures ; et vos clients, parmi vos contacts, jamais leurs coordonnées bancaires. Lues par l’API publique de Pennylane, avec un jeton que vous y créez et collez ici, gardé dans le trousseau de votre appareil. La première lecture prend plusieurs minutes pour un long historique ; ensuite, seul ce qui a changé est lu. En lecture seule : rien n’est jamais écrit chez Pennylane. Pas celle de Pennylane : un client indépendant de son API publique." }
+brings = ["contacts", "invoices"]
+hosts = ["app.pennylane.com"]
+credentials = ["token", "username"]
+methods = ["GET"]
+make_token = "https://app.pennylane.com/"
+pace = { requests = 25, seconds = 5 }
+file = "https://github.com/aurelienpierre/sioul-extensions/releases/download/pennylane-0.1.0/pennylane-0.1.0.wasm"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[extension.fields.token]
+label = { en = "API token", fr = "Jeton d’API" }
+help = { en = "In Pennylane: Settings, Connectivity, Developers, then Generate an API token. Choose Read only, with customer invoices and customers. It needs an administrator's rights and an Essential plan or higher.", fr = "Dans Pennylane : Paramètres, Connectivité, Développeurs, puis générez un jeton d’API. Choisissez la lecture seule, avec les factures clients et les clients. Il y faut des droits d’administrateur et l’offre Essentiel ou au-dessus." }
+
+[extension.fields.username]
+label = { en = "Company number (a firm's token)", fr = "Numéro du dossier (jeton de cabinet)" }
+help = { en = "Only for a token made by an accounting firm: the number of the company to read. Leave it empty for a company's own token.", fr = "Seulement pour un jeton créé par un cabinet comptable : le numéro du dossier à lire. Laissez vide pour le jeton propre à une entreprise." }
