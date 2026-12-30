@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Pennylane's extension tried through Sioul's own window against this stand-in:
+# what Sioul's tools/trial/extension.sh reads. From Sioul's repository, once
+# tools/trial-manifest.sh pennylane made the trial's manifest here:
+#     tools/trial/extension.sh OUT ../sioul-extensions/out/trial/manifest.toml ../sioul-extensions/pennylane/standin
+id = "pennylane"
+host = "app.pennylane.com"
+server = ["python3", "server.py", "--host", "192.88.99.10", "--port", "443", "--cert", "{cert}", "--key", "{key}", "--journal", "{journal}", "--scenario", "{scenario}"]
+secret = '{"t":"standin-company-token"}'
+check = ["python3", "check.py"]
+contacts = { set = "customers", cards = "cards" }
+
+# The whole history, over several refreshes a minute apart, then its PDFs.
+[[step]]
+name = "first"
+until = "settled"
+minutes = 40
+
+# A new invoice, one paid, two deleted, a customer's number; its PDF sends on to a host the manifest does not name.
+[[step]]
+name = "elsewhere"
+scenario = { scenario = "changes", pdf = "elsewhere" }
+
+# The same company, the PDF where it belongs.
+[[step]]
+name = "changes"
+scenario = "changes"
+
+# The second request answered 429, with a minute to wait.
+[[step]]
+name = "waits"
+scenario = { scenario = "changes", rate_limited_at = 2 }
+
+# The token refused, at once.
+[[step]]
+name = "refused"
+scenario = { scenario = "changes", token_refused_after = 0 }
