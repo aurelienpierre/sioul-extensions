@@ -694,6 +694,74 @@ impl Contact {
     }
 }
 
+impl Invoice {
+    /// The invoice as Sioul will read it, within its bounds, one field that
+    /// would not read never making the whole reply refused: every text
+    /// cleaned; a shown one cut to [`MOST_TEXT`] (a line's description to
+    /// [`MOST_NOTE`]); an id of another thing (the customer, the invoice
+    /// credited) too long left out, as a cut one is another; an amount that
+    /// is no [`decimal`], a day that is not one, a currency that is not three
+    /// letters, a last change that is no instant left out; the first
+    /// [`MOST_INVOICE_LINES`] lines and [`MOST_PAID_ON`] payments' days kept;
+    /// a file whose address is not `https`, holds a space or passes
+    /// [`MOST_FILE_ADDRESS`] left out. None when the id is empty, or longer
+    /// than its bound.
+    pub fn bounded(self) -> Option<Self> {
+        let text = |text: &str| cut(text, MOST_TEXT, false);
+        let named = |id: &str| Some(cleaned(id, false)).filter(|id| id.chars().count() <= MOST_TEXT).unwrap_or_default();
+        let amount = |amount: String| if decimal(&amount) { amount } else { String::new() };
+        let day = |day: String| tasks::moment(Some(day), true).filter(|day| day.len() == 10).unwrap_or_default();
+        let id = named(&self.id);
+        if id.is_empty() {
+            return None;
+        }
+        let address = |url: &str| Some(cleaned(url, false)).filter(|url| url::https_host(url).is_some() && !url.contains(char::is_whitespace) && url.chars().count() <= MOST_FILE_ADDRESS);
+        Some(Self {
+            id,
+            number: text(&self.number),
+            state: text(&self.state),
+            date: day(self.date),
+            due: day(self.due),
+            service_from: day(self.service_from),
+            service_to: day(self.service_to),
+            currency: Some(cleaned(&self.currency, false).to_ascii_uppercase()).filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_uppercase())).unwrap_or_default(),
+            total: amount(self.total),
+            before_tax: amount(self.before_tax),
+            tax: amount(self.tax),
+            left: amount(self.left),
+            paid_on: self.paid_on.into_iter().map(day).filter(|day| !day.is_empty()).take(MOST_PAID_ON).collect(),
+            label: text(&self.label),
+            customer: named(&self.customer),
+            customer_name: text(&self.customer_name),
+            credits: named(&self.credits),
+            external_reference: text(&self.external_reference),
+            purchase_order: text(&self.purchase_order),
+            e_invoicing: text(&self.e_invoicing),
+            lines: self
+                .lines
+                .into_iter()
+                .take(MOST_INVOICE_LINES)
+                .map(|line| InvoiceLine {
+                    label: text(&line.label),
+                    description: cut(&line.description, MOST_NOTE, true),
+                    quantity: amount(line.quantity),
+                    unit: text(&line.unit),
+                    unit_price: amount(line.unit_price),
+                    vat: text(&line.vat),
+                    amount: amount(line.amount),
+                    discount: amount(line.discount),
+                })
+                .collect(),
+            file: self.file.and_then(|file| Some(InvoiceFile { url: address(&file.url)?, name: text(&file.name) })),
+            updated: tasks::moment(Some(self.updated), false).unwrap_or_default(),
+            kind: self.kind,
+            draft: self.draft,
+            paid: self.paid,
+            factur_x: self.factur_x,
+        })
+    }
+}
+
 /// The reply to a `refresh` call: the agendas, the sets of contacts (left
 /// out of the JSON when there are none, as an extension that brings none
 /// says nothing of them), and a problem if there was one.
@@ -1059,6 +1127,53 @@ mod tests {
         assert_eq!(serde_json::to_value(&empty).unwrap()["contacts"], json!([{ "id": "clients", "name": "Clients", "people": [] }]));
         assert_eq!(serde_json::to_value(RefreshReply::default()).unwrap(), json!({ "agendas": [], "problem": null }));
         assert_eq!(serde_json::to_value(RefreshReply::problem(ProblemKind::SignIn, "x")).unwrap().get("contacts"), None);
+    }
+
+    #[test]
+    fn an_invoice_is_bounded_as_sioul_counts() {
+        let long = "é".repeat(MOST_TEXT + 40);
+        let line = InvoiceLine { label: long.clone(), description: format!("One\r\nTwo\n{}", "d".repeat(MOST_NOTE)), quantity: "2".into(), unit: long.clone(), unit_price: "1e5".into(), vat: long.clone(), amount: "83.33".into(), discount: "a tenth".into() };
+        let read = Invoice {
+            id: " 7 ".into(),
+            number: long.clone(),
+            kind: "invoice".into(),
+            state: long.clone(),
+            date: "2026-11-20".into(),
+            due: "2026-02-31".into(),
+            service_from: "2026-11-20T10:00:00Z".into(),
+            currency: "euros".into(),
+            total: "120.00".into(),
+            tax: "20,00".into(),
+            paid_on: (0..40).map(|_| "2026-11-25".to_string()).chain(["soon".to_string()]).collect(),
+            customer: "9".repeat(MOST_TEXT + 1),
+            customer_name: long.clone(),
+            external_reference: long,
+            lines: vec![line; MOST_INVOICE_LINES + 1],
+            file: Some(InvoiceFile { url: format!("https://example.org/{}", "a".repeat(MOST_FILE_ADDRESS)), name: "x.pdf".into() }),
+            updated: "yesterday".into(),
+            ..Invoice::default()
+        }
+        .bounded()
+        .unwrap();
+        assert_eq!(read.id, "7");
+        for text in [&read.number, &read.state, &read.customer_name, &read.external_reference, &read.lines[0].label, &read.lines[0].unit, &read.lines[0].vat] {
+            assert_eq!(text.chars().count(), MOST_TEXT, "a shown text is cut");
+        }
+        assert_eq!((read.date.as_str(), read.due.as_str(), read.service_from.as_str()), ("2026-11-20", "", ""), "a day or nothing");
+        assert_eq!((read.total.as_str(), read.tax.as_str(), read.currency.as_str(), read.updated.as_str()), ("120.00", "", "", ""));
+        assert_eq!((read.paid_on.len(), read.lines.len()), (MOST_PAID_ON, MOST_INVOICE_LINES));
+        assert_eq!(read.customer, "", "a cut id is another's");
+        assert!(read.lines[0].description.starts_with("One\nTwo\nd") && read.lines[0].description.chars().count() == MOST_NOTE);
+        assert_eq!((read.lines[0].quantity.as_str(), read.lines[0].unit_price.as_str(), read.lines[0].amount.as_str(), read.lines[0].discount.as_str()), ("2", "", "83.33", ""));
+        assert_eq!(read.file, None, "an address too long is left out, never cut into another");
+        let base = || Invoice { id: "7".into(), ..Invoice::default() };
+        assert_eq!(base().bounded(), Some(base()));
+        let file = |url: &str| Invoice { file: Some(InvoiceFile { url: url.into(), name: String::new() }), ..base() }.bounded().and_then(|i| i.file).map(|f| f.url);
+        assert_eq!(file("https://example.org/a.pdf"), Some("https://example.org/a.pdf".to_string()));
+        assert_eq!((file("http://example.org/a.pdf"), file("https://example.org/a b.pdf")), (None, None));
+        assert_eq!(Invoice { updated: "2026-11-20T10:00:00Z".into(), ..base() }.bounded().map(|i| i.updated), Some("2026-11-20T10:00:00Z".to_string()));
+        assert_eq!(Invoice { id: "7".repeat(MOST_TEXT + 1), ..Invoice::default() }.bounded(), None);
+        assert_eq!(Invoice::default().bounded(), None);
     }
 
     #[test]

@@ -11,7 +11,9 @@
 //! `status`, `date`, `deadline`, amounts as strings, `customer {id}`,
 //! `public_file_url`; their lines beside the list when it is asked with
 //! `include=invoice_lines` (`included.invoice_lines`, by invoice, twenty at
-//! most each), else by their own path. What the reference leaves open (a
+//! most each), else by their own path; the days of the service in each line's
+//! `performance_period` (the invoice's own `performance_date` is null for a
+//! company that is not German). What the reference leaves open (a
 //! field's exact name in an answer) is read under each name it may take, and
 //! checked with a real account before use.
 
@@ -130,15 +132,24 @@ pub fn lines(values: &[Value]) -> Vec<InvoiceLine> {
     ordered.into_iter().map(line).collect()
 }
 
-/// The lines an invoice carries: its `invoice_lines` list when it holds
-/// them, whole; none when it holds only their link, or the first of them
-/// (`has_more`).
-pub fn lines_of(value: &Value) -> Option<Vec<InvoiceLine>> {
+/// The lines an invoice carries, as Pennylane writes them: its
+/// `invoice_lines` list when it holds them, whole; none when it holds only
+/// their link, or some of them that it does not say are all
+/// (`has_more: false`).
+pub fn lines_of(value: &Value) -> Option<&Vec<Value>> {
     let held = &value["invoice_lines"];
-    if held["has_more"].as_bool() == Some(true) {
-        return None;
-    }
-    held.as_array().or_else(|| held["items"].as_array()).map(|all| lines(all))
+    held.as_array().or_else(|| held["items"].as_array().filter(|_| held["has_more"].as_bool() == Some(false)))
+}
+
+/// Its lines put in an invoice, in the PDF's order, and the days they bill:
+/// the first and the last of their `performance_period`s. A single day says
+/// its end alone (`start_date` null).
+pub fn put_lines(invoice: &mut Invoice, values: &[Value]) {
+    invoice.lines = lines(values);
+    let mut days: Vec<String> = values.iter().flat_map(|line| [day(&line["performance_period"]["start_date"]), day(&line["performance_period"]["end_date"])]).filter(|day| !day.is_empty()).collect();
+    days.sort();
+    invoice.service_from = days.first().cloned().unwrap_or_default();
+    invoice.service_to = days.last().cloned().unwrap_or_default();
 }
 
 /// The invoices of a list's answer, each with its lines put back in it where
@@ -163,8 +174,8 @@ pub fn with_lines(items: Vec<Value>, answer: &Value) -> Vec<Value> {
 /// A customer invoice of Pennylane as an invoice for Sioul: its number (none
 /// on a draft), kind (a credit note when its status or kind says so), state
 /// (Pennylane's own word), days, amounts as decimal strings, customer,
-/// credited invoice, references, e-invoicing, its lines when the answer holds
-/// them, its PDF's link (`public_file_url`, a draft's never: a draft's PDF
+/// credited invoice, references, e-invoicing, its lines and the days they
+/// bill when the answer holds them, its PDF's link (`public_file_url`, a draft's never: a draft's PDF
 /// has no final number), and its last change.
 pub fn invoice(value: &Value) -> Option<Invoice> {
     let id = id(value);
@@ -187,7 +198,7 @@ pub fn invoice(value: &Value) -> Option<Invoice> {
         Value::Object(_) => text(&value["e_invoicing"]["status"]),
         other => text(other),
     };
-    Some(Invoice {
+    let mut read = Invoice {
         id,
         number: if draft { String::new() } else { first(value, &["invoice_number", "number"]) },
         kind: if credit { "credit-note".into() } else { "invoice".into() },
@@ -195,8 +206,8 @@ pub fn invoice(value: &Value) -> Option<Invoice> {
         state,
         date: day(&value["date"]),
         due: day(&value["deadline"]),
-        service_from: day(&value["performance_date"]),
-        service_to: day(&value["performance_end_date"]),
+        service_from: String::new(),
+        service_to: String::new(),
         total: Some(amount(&value["currency_amount"])).filter(|a| !a.is_empty() || !euros).unwrap_or_else(|| amount(&value["amount"])),
         currency,
         before_tax: amount(&value["currency_amount_before_tax"]),
@@ -212,10 +223,14 @@ pub fn invoice(value: &Value) -> Option<Invoice> {
         purchase_order: first(value, &["purchase_order_reference"]),
         e_invoicing,
         factur_x: value["factur_x"].as_bool().unwrap_or(false),
-        lines: lines_of(value).unwrap_or_default(),
+        lines: Vec::new(),
         file,
         updated: text(&value["updated_at"]),
-    })
+    };
+    if let Some(lines) = lines_of(value) {
+        put_lines(&mut read, lines);
+    }
+    Some(read)
 }
 
 /// An id a field names: `{id}` or a number.
@@ -288,12 +303,21 @@ mod tests {
         // An amount Sioul would not read is left out, never the invoice.
         assert_eq!(invoice(&json!({ "id": 1004, "currency_amount": 1.2e30 })).unwrap().total, "");
         assert!(!holds_lines(&json!({ "invoice_lines": { "url": "https://app.pennylane.com/x" } })));
+        assert!(!holds_lines(&json!({ "invoice_lines": { "items": [{ "label": "one" }] } })), "not said to be all: not taken for all");
+        // The days billed: over all the lines, a single day saying its end alone; the invoice's own `performance_date` not read.
+        let billed = invoice(&json!({ "id": 1008, "performance_date": "2020-01-01", "invoice_lines": [
+            { "label": "a", "performance_period": { "start_date": null, "end_date": "2026-11-12", "date_type": "service_date" } },
+            { "label": "b", "performance_period": { "start_date": "2026-11-03", "end_date": "2026-11-28", "date_type": "service_period" } },
+            { "label": "c", "performance_period": null }] })).unwrap();
+        assert_eq!((billed.service_from.as_str(), billed.service_to.as_str()), ("2026-11-03", "2026-11-28"));
+        let unsaid = invoice(&json!({ "id": 1009, "performance_date": "2026-11-12", "invoice_lines": [{ "label": "a" }] })).unwrap();
+        assert_eq!((unsaid.service_from.as_str(), unsaid.service_to.as_str()), ("", ""));
         // The lines beside the list, by invoice: put back in it when they are whole; in the PDF's order.
         let list = json!({ "items": [{ "id": 1 }, { "id": 2 }, { "id": 3 }], "included": { "invoice_lines": {
             "1": { "items": [{ "label": "last", "section_rank": 2, "rank": 0 }, { "label": "second", "section_rank": 1, "rank": 1 }, { "label": "first", "section_rank": 1, "rank": 0 }], "has_more": false, "next_url": null },
             "2": { "items": [{ "label": "one of many" }], "has_more": true, "next_url": "https://app.pennylane.com/x" } } } });
         let held = with_lines(list["items"].as_array().unwrap().clone(), &list);
-        assert_eq!(lines_of(&held[0]).unwrap().iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), ["first", "second", "last"]);
+        assert_eq!(lines(lines_of(&held[0]).unwrap()).iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), ["first", "second", "last"]);
         assert!(!holds_lines(&held[1]) && !holds_lines(&held[2]), "in part, or not said: asked by their own path");
         assert_eq!(with_lines(vec![json!({ "id": 1 })], &json!({ "items": [] })), vec![json!({ "id": 1 })], "nothing beside the list");
         // Another currency: never the euros' `amount` for its total, and what is left (no currency said) not read.

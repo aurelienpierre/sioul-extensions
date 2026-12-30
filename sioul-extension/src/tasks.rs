@@ -165,7 +165,7 @@ pub fn real_day(day: &str) -> bool {
 
 /// A day (`2026-11-20`, when `day` is allowed) or an RFC 3339 instant
 /// (`2026-11-20T10:00:00Z`, or with an offset), kept when it reads as one.
-fn moment(text: Option<String>, day: bool) -> Option<String> {
+pub(crate) fn moment(text: Option<String>, day: bool) -> Option<String> {
     let text = cleaned(text.as_deref()?, false);
     let bytes = text.as_bytes();
     let date = bytes.len() >= 10 && bytes[..10].iter().enumerate().all(|(i, b)| if i == 4 || i == 7 { *b == b'-' } else { b.is_ascii_digit() }) && real_day(&text[..10]);

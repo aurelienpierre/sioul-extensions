@@ -21,7 +21,7 @@ all it needs. It listens on this computer alone.
 
 The scenarios (SCENARIOS, below): plain, firm, firm-list-of-companies,
 bare-scopes, scopes-missing, token-refused-after, rate-limited-at,
-pdf-elsewhere, pdf-not-a-pdf, changes.
+pdf-elsewhere, pdf-not-a-pdf, pdf-expired, changes.
 """
 import argparse
 import base64
@@ -68,9 +68,9 @@ DEFAULTS = {
     # What /me gives as the token's scopes. The scopes page (docs/v2-scopes, 31 Mar 2026) writes
     # them « customers:readonly »; the schema of /me gives bare names as its example.
     "scopes": READS,
-    # What a firm's token without X-Company-Id gets: not written in the reference. A status, or
-    # "no-company" (200 from /me, its company null). None: the journal says it was asked, 500.
-    "firm_without_company": None,
+    # What a firm's token without X-Company-Id gets: 400 (docs/firm-api, « Errors », 30 Dec 2026).
+    # Another status, or "no-company" (200 from /me, its company null, as its schema allows), on demand.
+    "firm_without_company": 400,
     # GET /companies: no page of the company API names it (404 on 29 Dec 2026).
     "companies": False,
     # Refused (401) once this many requests were answered since the scenario was set.
@@ -78,13 +78,14 @@ DEFAULTS = {
     # The request, counted since the scenario was set, that answers 429, and what it asks to wait.
     "rate_limited_at": None, "retry_after": 60,
     # "plain", "elsewhere" (the link sends on to a host of its own), "not-a-pdf" (a web page).
+    # "expired": 404, plain words (the reference says a link lasts thirty minutes, not what follows).
     "pdf": "plain",
     # The company's changes made, and in the change logs.
     "changes": False,
 }
 SCENARIOS = {
     "plain": {},
-    "firm": {"firm_without_company": 403},
+    "firm": {"firm_without_company": 400},
     "firm-list-of-companies": {"firm_without_company": "no-company", "companies": True},
     "bare-scopes": {"scopes": ["customer_invoices", "customers"]},
     "scopes-missing": {"scopes": ["customers:readonly"]},
@@ -92,6 +93,7 @@ SCENARIOS = {
     "rate-limited-at": {"rate_limited_at": 5},
     "pdf-elsewhere": {"pdf": "elsewhere"},
     "pdf-not-a-pdf": {"pdf": "not-a-pdf"},
+    "pdf-expired": {"pdf": "expired"},
     "changes": {"changes": True},
 }
 
@@ -201,7 +203,8 @@ class Company:
         return {
             **one, **amounts, "description": "", "unit": None, "product": None, "ean_code": None, "ledger_account": {"id": 1255, "number": "706000", "url": f"{SITE}{API}/ledger_accounts/1255"},
             "discount": {"type": "absolute", "value": "0"}, "section_rank": None, "rank": at, "imputation_dates": None,
-            "performance_period": {"start_date": invoice["date"], "end_date": invoice["date"], "date_type": "service_date"}, **self.times("customer_invoices", invoice), "substance": "services", "custom_fields": [],
+            # "service_date: single service date (end_date only)"; its start is "null for single-date types"
+            "performance_period": {"start_date": None, "end_date": invoice["date"], "date_type": "service_date"}, **self.times("customer_invoices", invoice), "substance": "services", "custom_fields": [],
         }
 
     def lines(self, invoice):
@@ -216,8 +219,8 @@ class Company:
                 "paid", "status", "draft", "remaining_amount_with_tax", "remaining_amount_without_tax")
         return {
             **{key: one[key] for key in kept},
-            # "the end date of the first line's performance period"
-            "performance_date": one["date"], "language": "fr_FR", "email_status": None if one["draft"] else "sent", "discount": {"type": "absolute", "value": "0"},
+            # "Null if the company does not use German accounting": this one is French
+            "performance_date": None, "language": "fr_FR", "email_status": "not_sent" if one["draft"] else "sent", "discount": {"type": "absolute", "value": "0"},
             "ledger_entry": {"id": 42000 + ident}, "public_file_url": self.link(ident) if one["has_pdf"] else None, "filename": f"{one['invoice_number'] or 'brouillon'}.pdf" if one["has_pdf"] else None,
             "special_mention": None, "sale_type": "services", "customer": named("customers", one["customer_id"]), "payment_method_ledger_account": None,
             "invoice_line_sections": beside("invoice_line_sections"), "invoice_lines": beside("invoice_lines"), "custom_header_fields": beside("custom_header_fields"), "categories": beside("categories"),
@@ -343,6 +346,7 @@ class Standin:
         self.lock = threading.Lock()
         self.asked = defaultdict(deque)
         self.said, self.count = None, 0
+        self.room = {}
 
     def settings(self):
         said = self.scenario()
@@ -377,12 +381,13 @@ class Standin:
                     noted["filter"] = query["filter"]
             if method != "GET":
                 noted["WRITE"] = True
+            self.room = {}
             try:
                 status, more, body = self.answered(method, split.path, query, headers, whose, settings, noted)
             except Refused as no:
                 status, more, body = no.status, no.headers, no.body
             noted["status"] = status
-            return status, more, body, noted
+            return status, {**self.room, **more}, body, noted
 
     def answered(self, method, path, query, headers, whose, settings, noted):
         if method != "GET":
@@ -405,7 +410,9 @@ class Standin:
             company = headers.get("X-Company-Id")
             if company is None:
                 self.no_company(path, settings, noted)
-            elif company != str(self.company.company["id"]):
+            elif not re.fullmatch(r"\d+", company):
+                raise bad("X-Company-Id must be an integer")
+            elif int(company) != self.company.company["id"]:
                 raise Refused(404, {"error": "Not Found", "status": 404})
         if settings["changes"]:
             self.company.change(datetime.datetime.now(UTC))
@@ -414,14 +421,14 @@ class Standin:
     def pace(self, whose, settings):
         if settings["rate_limited_at"] == self.count:
             raise self.wait(settings["retry_after"])
-        if not self.paced:
-            return
         now, asked = self.clock(), self.asked[whose]
         while asked and now - asked[0] >= WINDOW:
             asked.popleft()
-        if len(asked) >= PACE:
+        if self.paced and len(asked) >= PACE:
             raise self.wait(max(1, round(WINDOW - (now - asked[0]))))
         asked.append(now)
+        # "Every API response includes the following headers"
+        self.room = {"ratelimit-limit": str(PACE), "ratelimit-remaining": str(max(0, PACE - len(asked))), "ratelimit-reset": str(int(time.time() + WINDOW - (now - asked[0])))}
 
     def wait(self, seconds):
         """docs/rate-limiting-1, 6 Feb 2026: plain words, and these headers."""
@@ -431,12 +438,10 @@ class Standin:
     def no_company(self, path, settings, noted):
         says = settings["firm_without_company"]
         noted["firm_without_company"] = True
-        if says is None:
-            raise error(500, "standin", "The reference does not say what a firm's token without X-Company-Id gets: name a scenario")
         if says == "no-company":
             if path in (API + "/me", API + "/companies"):
                 return
-            says = 403
+            says = 400
         raise error(says, "forbidden" if says == 403 else "bad_request", "X-Company-Id is required")
 
     def scope(self, settings, name):
@@ -462,7 +467,10 @@ class Standin:
             include = query.get("include")
             if include not in (None, "", "invoice_lines"):
                 raise bad(f"Unsupported include: {include}")
-            if include == "invoice_lines":
+            # Those made from imported accounting entries, left out unless asked; this company has none.
+            if query.get("include_invoices_created_from_ledger_entries", "false") not in ("true", "false"):
+                raise bad("include_invoices_created_from_ledger_entries must be true or false")
+            if include == "invoice_lines" and of:
                 out["included"] = {"invoice_lines": {str(one["id"]): self.included(one) for one in of}}
             return out
         beside = re.fullmatch(r"/customer_invoices/(\d+)(/invoice_lines|/matched_transactions)?", path)
@@ -491,7 +499,7 @@ class Standin:
         """« Invoice lines grouped by parent invoice ID », 20 at most each (reference/getcustomerinvoices)."""
         lines = self.company.lines(one)
         more = len(lines) > 20
-        return {"items": lines[:20], "has_more": more, "next_url": f"{SITE}{API}/customer_invoices/{one['id']}/invoice_lines?cursor={self.cursor('/customer_invoices/%d/invoice_lines' % one['id'], 20, 'rank')}" if more else None}
+        return {"items": lines[:20], "has_more": more, "next_url": f"{SITE}{API}/customer_invoices/{one['id']}/invoice_lines?sort=rank&cursor={self.cursor('/customer_invoices/%d/invoice_lines' % one['id'], 20)}" if more else None}
 
     # --- lists: docs/using-cursor-based-pagination, 3 Jun 2026
 
@@ -501,29 +509,30 @@ class Standin:
             raise bad(f"limit must be between 1 and {most}")
         return int(raw)
 
-    def cursor(self, path, at, sort):
-        return base64.urlsafe_b64encode(json.dumps([path, at, sort]).encode()).decode()
+    def cursor(self, path, at):
+        """A place alone: "sort" and "filter" are to be sent again with it, or the list goes on in another order."""
+        return base64.urlsafe_b64encode(json.dumps([path, at]).encode()).decode()
 
-    def at(self, path, query, sort):
+    def at(self, path, query):
         """Where a cursor says the list goes on; one of another list is refused (400)."""
         if not query.get("cursor"):
-            return 0, sort
+            return 0
         try:
-            of, at, sorted_by = json.loads(base64.urlsafe_b64decode(query["cursor"]))
+            of, at = json.loads(base64.urlsafe_b64decode(query["cursor"]))
             assert of == path
         except (ValueError, AssertionError, TypeError, binascii.Error):
             raise bad("Invalid cursor") from None
-        return at, sorted_by
+        return at
 
     def page(self, path, query, records, sorts):
         limit = self.limit(query, 100)
-        start, sort = self.at(path, query, query.get("sort") or "-id")
+        start, sort = self.at(path, query), query.get("sort") or "-id"
         field = sort.lstrip("-")
         if field not in sorts:
             raise bad(f"Unsupported sort: {field}")
         ordered = sorted(records, key=lambda r: (r[field], r["id"]), reverse=sort.startswith("-"))
         more = start + limit < len(ordered)
-        return ordered[start:start + limit], {"has_more": more, "next_cursor": self.cursor(path, start + limit, sort) if more else None}
+        return ordered[start:start + limit], {"has_more": more, "next_cursor": self.cursor(path, start + limit) if more else None}
 
     def log(self, path, query, records):
         """reference/getcustomerinvoiceschanges, 29 Dec 2026."""
@@ -543,15 +552,15 @@ class Standin:
             # "at or after this date"
             begin = next((n for n, r in enumerate(records) if datetime.datetime.fromisoformat(r["processed_at"].replace("Z", "+00:00")) >= day), len(records))
         else:
-            begin, _ = self.at(path, query, "")
+            begin = self.at(path, query)
         more = begin + limit < len(kept)
-        return {"items": kept[begin:begin + limit], "has_more": more, "next_cursor": self.cursor(path, begin + limit, "") if more else None}
+        return {"items": kept[begin:begin + limit], "has_more": more, "next_cursor": self.cursor(path, begin + limit) if more else None}
 
     def pdf(self, query, settings, noted):
         ident = self.company.linked(query.get("encrypted_id", ""))
         noted["pdf"] = ident
         one = self.company.kinds["customer_invoices"].get(ident)
-        if one is None:
+        if one is None or settings["pdf"] == "expired":
             raise Refused(404, b"Not Found", {"Content-Type": "text/plain"})
         if settings["pdf"] == "elsewhere":
             return 302, {"Location": "https://files.standin.example/standin/elsewhere.pdf"}, b""

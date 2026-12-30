@@ -10,7 +10,7 @@
 //!   customer invoices and customers. A token of an accounting firm is tied
 //!   to no company: the form's second field, left empty otherwise, takes the
 //!   company's number, sent with every request (`X-Company-Id`). Without it,
-//!   such a token is said for what it is, and the number asked for; the
+//!   Pennylane refuses such a token (400): said for what it is, and the number asked for; the
 //!   reference names no list of companies, so `GET /companies` is tried then
 //!   as a courtesy alone (`choose`). The token and the company are kept in
 //!   the device's keyring, never in a file or a log.
@@ -36,7 +36,7 @@
 //!   shape stops the read: never taken for whole, so nothing is let go.
 //! - **Refusals, by their reach**: a detail refused for one invoice (404,
 //!   403, 410, 422 on its lines or payments) is that invoice's alone, kept
-//!   without it and asked again a day later; a list or a change log refused
+//!   without it (each detail for itself) and asked again a day later; a list or a change log refused
 //!   for good restarts the whole read once a day at most; a 401 stops all
 //!   until a sign-in; a 429, or the service down with `retry-after`, waits.
 //! - **What it hands back**: the customers as one set of contacts, the
@@ -90,8 +90,8 @@ const MARGIN: i64 = 3_600;
 /// A day: an invoice whose detail was refused is asked again after it, and a
 /// refused list restarts the whole read once in it at most.
 const DAY: i64 = 86_400;
-/// The most invoices kept with a detail refused (`Memo::details`): past it,
-/// the oldest mark goes, and its invoice is asked again.
+/// The most details kept as refused (`Memo::details`): past it,
+/// the oldest mark goes, and its detail is asked again when its invoice is.
 const MOST_DETAILS: usize = 500;
 /// A page of a list, and of a change log.
 const PAGE: u32 = 100;
@@ -115,6 +115,14 @@ const WAIT: i64 = 60;
 /// The sets' ids.
 const CUSTOMERS: &str = "customers";
 const INVOICES: &str = "invoices";
+/// Asked with every list of invoices: those Pennylane made from imported
+/// accounting entries too, which it leaves out unless asked. The whole
+/// history is said to be read, and a company that came to Pennylane from
+/// other software has its older invoices there.
+const IMPORTED: &str = "include_invoices_created_from_ledger_entries=true";
+/// An invoice's details, as `Memo::details` names them.
+const LINES: &str = "lines";
+const PAYMENTS: &str = "payments";
 
 // ---------------------------------------------------------------- what is kept
 
@@ -187,9 +195,9 @@ struct Memo {
     /// The last file wanted again that was asked: the next refresh goes on after it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     wanted_after: String,
-    /// Invoices whose detail (lines, payments' days) Pennylane refused (404,
-    /// 403, 410, 422), by id, with when: kept without it, asked again a day
-    /// later, or when a change log names them.
+    /// The details of invoices Pennylane refused (404, 403, 410, 422), as
+    /// `<id>/lines` and `<id>/payments`, with when: the invoice kept without
+    /// that one, asked again a day later, or when a change log names it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     details: BTreeMap<String, i64>,
     /// When a refused list last restarted the whole read: once a day at most.
@@ -209,6 +217,21 @@ impl Memo {
     fn read(memo: Option<&str>, company: &str) -> Memo {
         memo.and_then(|m| serde_json::from_str::<Memo>(m).ok()).filter(|m| m.company == company).unwrap_or(Memo { company: company.to_string(), ..Memo::default() })
     }
+
+    /// The marks of an invoice's details forgotten: they are asked again.
+    fn ask_details_again(&mut self, id: &str) {
+        self.details.retain(|detail, _| invoice_of(detail) != id);
+    }
+}
+
+/// A detail of an invoice, as `Memo::details` names it.
+fn detail_of(id: &str, which: &str) -> String {
+    format!("{id}/{which}")
+}
+
+/// The invoice of a detail of `Memo::details`.
+fn invoice_of(detail: &str) -> &str {
+    detail.split('/').next().unwrap_or(detail)
 }
 
 // ---------------------------------------------------------------- the requests
@@ -282,8 +305,10 @@ fn retry_after(answer: &sioul_extension::Answer) -> Option<i64> {
     answer.header("retry-after").and_then(|s| s.trim().parse::<i64>().ok()).filter(|s| *s > 0)
 }
 
-/// Pennylane's own error words, short, never a value: its `message`, which
-/// says which scope is missing, else its `error`, a code.
+/// Pennylane's own error words, cut to 120 characters: its `message`, which
+/// says which scope is missing, else its `error`, a code. They are shown on
+/// the card and in the log as Pennylane wrote them; the token is hidden there
+/// (`Host::hide`), and no request of this extension carries another secret.
 fn error_of(body: &str) -> String {
     let body: Value = serde_json::from_str(body).unwrap_or_default();
     let said = Some(api::text(&body["message"])).filter(|m| !m.is_empty()).unwrap_or_else(|| api::text(&body["error"]));
@@ -350,18 +375,21 @@ impl Extension for Pennylane {
             return SignInReply::Problem(Problem::new(ProblemKind::SignIn, "the form: no token was given"));
         };
         host.hide(&[&token]);
-        // The company's number, for a firm's token: digits, whatever spaces they are pasted with.
+        // The company's number, for a firm's token: digits, whatever spaces
+        // they are pasted with, as Pennylane's own ids write them (no zero
+        // before: `/me`'s would never be the same).
         let number: String = call.credentials.as_ref().and_then(|c| c.username.as_deref()).unwrap_or_default().chars().filter(|c| !c.is_whitespace()).collect();
         if !number.chars().all(|c| c.is_ascii_digit()) {
             return SignInReply::Problem(Problem::new(ProblemKind::Refused, "the form: the company's number is made of digits alone (leave it empty for a company's own token)"));
         }
-        let company = call.choice.clone().unwrap_or(number);
+        let company = call.choice.clone().unwrap_or_else(|| number.trim_start_matches('0').to_string());
         let mut api = Api { host, token: token.clone(), company: company.clone(), asked: 0, most: MOST_REQUESTS };
         let me = match api.get("/me") {
             Ok(me) => me,
-            Err(Stop::Refused(why) | Stop::Rejected(why)) if !company.is_empty() => return SignInReply::Problem(Problem::new(ProblemKind::Refused, format!("{why}: the token does not reach the company of this number"))),
-            // Refused, but not the token itself (401): what a firm's token gets without a company is not written.
-            Err(Stop::Refused(why) | Stop::Rejected(why)) => {
+            Err(Stop::Rejected(why)) if !company.is_empty() => return SignInReply::Problem(Problem::new(ProblemKind::Refused, format!("{why}: the token does not reach the company of this number"))),
+            // A firm's token without a company: 400 (Pennylane's page of the firms' API, « Errors »).
+            // A 403 is a permission missing, said as any other (`problem_of`).
+            Err(Stop::Rejected(why)) => {
                 api.host.log(&format!("sign-in: {why}"));
                 Value::Null
             }
@@ -624,7 +652,7 @@ fn whole_read(api: &mut Api, memo: &mut Memo, read: &mut Read, now: i64) -> Resu
                 rules.push(serde_json::json!({ "field": "id", "operator": "gt", "value": after }));
             }
             let filter = if rules.is_empty() { String::new() } else { format!("&filter={}", url::encode(&Value::Array(rules).to_string())) };
-            let path = format!("/customer_invoices?limit={limit}&sort=id&include=invoice_lines{filter}");
+            let path = format!("/customer_invoices?limit={limit}&sort=id&include=invoice_lines&{IMPORTED}{filter}");
             let answer = api.get(&path)?;
             let (items, next) = page(&answer, "/customer_invoices")?;
             let items = api::with_lines(items, &answer);
@@ -673,51 +701,61 @@ fn whole_read(api: &mut Api, memo: &mut Memo, read: &mut Read, now: i64) -> Resu
 ///
 /// A detail Pennylane refuses for this invoice alone (404, 403, 410, 422)
 /// is this invoice's alone: it is kept without that detail, marked in
-/// `details`, and its details are asked again a day later (or when a change
-/// log names it, `changes`). It restarts nothing and is never gone. A 401,
-/// a 429 or the service down stop the refresh as any request does.
+/// `details`, asked again a day later (or when a change log names it,
+/// `changes`); its other detail is read all the same. It restarts nothing and
+/// is never gone. A 401, a 429 or the service down stop the refresh as any
+/// request does.
 fn complete(api: &mut Api, value: &Value, details: &mut BTreeMap<String, i64>, now: i64) -> Result<Option<Invoice>, Stop> {
     let Some(mut invoice) = api::invoice(value) else { return Ok(None) };
-    if details.get(&invoice.id).is_some_and(|at| now - at < DAY) {
-        return Ok(Some(invoice));
-    }
-    let lines = !api::holds_lines(value);
-    let payments = payments_asked(&invoice);
+    let refused_today = |which: &str| details.get(&detail_of(&invoice.id, which)).is_some_and(|at| now - at < DAY);
+    let lines = !api::holds_lines(value) && !refused_today(LINES);
+    let payments = payments_asked(&invoice) && !refused_today(PAYMENTS);
     if api.left() < u32::from(lines) + u32::from(payments) {
         return Err(Stop::Spent);
     }
-    let mut refused = false;
+    let mut refused: Vec<(&str, bool)> = Vec::new();
     if lines {
         match lines_apart(api, &invoice.id) {
-            Ok(lines) => invoice.lines = lines,
+            Ok(lines) => {
+                api::put_lines(&mut invoice, &lines);
+                refused.push((LINES, false));
+            }
             // Another shape too: this invoice's alone, never lines kept in part as if they were all.
-            Err(Stop::Rejected(_) | Stop::Refused(_) | Stop::Changed(_)) => refused = true,
+            Err(Stop::Rejected(_) | Stop::Refused(_) | Stop::Changed(_)) => refused.push((LINES, true)),
             Err(stop) => return Err(stop),
         }
     }
     if payments {
         match api.get(&format!("/customer_invoices/{}/matched_transactions?limit={PAGE}", invoice.id)) {
-            Ok(answer) => invoice.paid_on = api::paid_days(&answer),
-            Err(Stop::Rejected(_) | Stop::Refused(_)) => refused = true,
+            Ok(answer) => {
+                invoice.paid_on = api::paid_days(&answer);
+                refused.push((PAYMENTS, false));
+            }
+            Err(Stop::Rejected(_) | Stop::Refused(_)) => refused.push((PAYMENTS, true)),
             Err(stop) => return Err(stop),
         }
     }
-    if refused {
-        details.insert(invoice.id.clone(), now);
-        while details.len() > MOST_DETAILS {
-            let Some(oldest) = details.iter().min_by_key(|(_, at)| **at).map(|(id, _)| id.clone()) else { break };
-            details.remove(&oldest);
+    for (which, refused) in refused {
+        let detail = detail_of(&invoice.id, which);
+        if refused {
+            details.insert(detail, now);
+            api.host.log(&format!("refresh: Pennylane refused a detail of one invoice ({which}); it is kept without it, asked again in a day"));
+        } else {
+            details.remove(&detail);
         }
-        api.host.log("refresh: Pennylane refused a detail of one invoice; it is kept without it, asked again in a day");
-    } else {
-        details.remove(&invoice.id);
     }
-    Ok(Some(invoice))
+    while details.len() > MOST_DETAILS {
+        let Some(oldest) = details.iter().min_by_key(|(_, at)| **at).map(|(detail, _)| detail.clone()) else { break };
+        details.remove(&oldest);
+    }
+    // Within what Sioul reads: one text too long would have it refuse the whole reply.
+    Ok(invoice.bounded())
 }
 
 /// An invoice's lines by their own path, a hundred a page, to its last page
-/// or to as many as Sioul takes (`MOST_INVOICE_LINES`).
-fn lines_apart(api: &mut Api, id: &str) -> Result<Vec<sioul_extension::InvoiceLine>, Stop> {
+/// or to as many as Sioul takes (`MOST_INVOICE_LINES`), as Pennylane writes
+/// them.
+fn lines_apart(api: &mut Api, id: &str) -> Result<Vec<Value>, Stop> {
     let path = format!("/customer_invoices/{id}/invoice_lines?limit={PAGE}&sort=id");
     let mut all: Vec<Value> = Vec::new();
     let mut cursor = String::new();
@@ -727,18 +765,16 @@ fn lines_apart(api: &mut Api, id: &str) -> Result<Vec<sioul_extension::InvoiceLi
         all.extend(items);
         match next {
             Some(next) if all.len() < sioul_extension::MOST_INVOICE_LINES => cursor = next,
-            _ => {
-                let mut lines = api::lines(&all);
-                lines.truncate(sioul_extension::MOST_INVOICE_LINES);
-                return Ok(lines);
-            }
+            _ => return Ok(all),
         }
     }
 }
 
 /// The invoices of `ids` read again, as many at once as the requests left
-/// can complete; how many ids were asked (from the first). Stops when the
-/// requests are spent.
+/// can complete, in the order of `ids`; how many of them, from the first,
+/// were read. An invoice of many lines may cost more than was counted for it:
+/// the requests spent part way, those read before it count, so that the next
+/// refresh goes on after them. Stops when the requests are spent before any.
 fn invoices_of(api: &mut Api, read: &mut Read, ids: &[String], details: &mut BTreeMap<String, i64>, now: i64) -> Result<usize, Stop> {
     let take = (invoice_page(api) as usize).min(AT_ONCE).min(ids.len());
     if take == 0 {
@@ -746,11 +782,16 @@ fn invoices_of(api: &mut Api, read: &mut Read, ids: &[String], details: &mut BTr
     }
     let numbers: Vec<Value> = ids[..take].iter().filter_map(|id| id.parse::<u64>().ok()).map(Value::from).collect();
     if !numbers.is_empty() {
-        let path = format!("/customer_invoices?limit={PAGE}&include=invoice_lines&filter={}", filter("id", "in", Value::Array(numbers)));
+        let path = format!("/customer_invoices?limit={PAGE}&include=invoice_lines&{IMPORTED}&filter={}", filter("id", "in", Value::Array(numbers)));
         let answer = api.get(&path)?;
-        for value in api::with_lines(page(&answer, "/customer_invoices")?.0, &answer) {
-            if let Some(invoice) = complete(api, &value, details, now)? {
-                read.add_invoice(invoice);
+        let mut found: Vec<(usize, Value)> = api::with_lines(page(&answer, "/customer_invoices")?.0, &answer).into_iter().filter_map(|value| ids[..take].iter().position(|id| *id == api::id(&value)).map(|at| (at, value))).collect();
+        found.sort_by_key(|(at, _)| *at);
+        for (at, value) in found {
+            match complete(api, &value, details, now) {
+                Ok(Some(invoice)) => read.add_invoice(invoice),
+                Ok(None) => {}
+                Err(Stop::Spent) if at > 0 => return Ok(at),
+                Err(stop) => return Err(stop),
             }
         }
     }
@@ -797,8 +838,9 @@ fn wanted_read(api: &mut Api, memo: &mut Memo, read: &mut Read, wanted: &[String
 /// What changed since the last read, from both change logs, read first (a
 /// page holds a thousand changes): an invoice deleted handed on as gone at
 /// once; the customers and invoices inserted or updated wait in the memo and
-/// are read as the requests allow, the logs' places moved at once. Past
-/// `MOST_LEFT`, a whole read at the next refresh instead.
+/// are read as the requests allow, the logs' places moved at once, and with
+/// them the invoices whose detail was refused a day ago or more, a hundred a
+/// refresh. Past `MOST_LEFT`, a whole read at the next refresh instead.
 fn changes(api: &mut Api, memo: &mut Memo, read: &mut Read, now: i64) -> Result<(), Stop> {
     let since = memo.customers_at.clone();
     let (customers, at) = logged(api, memo, "/changelogs/customers", &since)?;
@@ -824,9 +866,10 @@ fn changes(api: &mut Api, memo: &mut Memo, read: &mut Read, now: i64) -> Result<
                 read.gone.push(id.clone());
             }
             memo.invoices_left.retain(|left| *left != id);
+            memo.ask_details_again(&id);
         } else {
             // Named by the log: its details asked again, refused before or not.
-            memo.details.remove(&id);
+            memo.ask_details_again(&id);
             if !memo.invoices_left.contains(&id) {
                 memo.invoices_left.push(id);
             }
@@ -839,6 +882,14 @@ fn changes(api: &mut Api, memo: &mut Memo, read: &mut Read, now: i64) -> Result<
         memo.invoices_left.clear();
         memo.whole_at = 0;
         return Ok(());
+    }
+    // A detail refused a day ago: asked again with its invoice, marked again if it is still refused.
+    let due: BTreeSet<String> = memo.details.iter().filter(|(_, at)| now - **at >= DAY).map(|(detail, _)| invoice_of(detail).to_string()).take(AT_ONCE).collect();
+    for id in due {
+        memo.ask_details_again(&id);
+        if !memo.invoices_left.contains(&id) {
+            memo.invoices_left.push(id);
+        }
     }
     // The customers named, a hundred a request.
     while !memo.customers_left.is_empty() {

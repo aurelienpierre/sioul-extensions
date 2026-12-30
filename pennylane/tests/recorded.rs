@@ -100,7 +100,7 @@ impl Fake {
         for invoice in whole["customer_invoices"].as_array_mut().unwrap() {
             let id = invoice["id"].clone();
             invoice["customer"] = json!({ "id": invoice["customer_id"] });
-            invoice["performance_date"] = invoice["date"].clone();
+            let day = invoice["date"].clone();
             if !invoice["credited_invoice_id"].is_null() {
                 invoice["credited_invoice"] = json!({ "id": invoice["credited_invoice_id"] });
             }
@@ -109,6 +109,7 @@ impl Fake {
             }
             for (rank, line) in invoice["invoice_lines"].as_array_mut().unwrap().iter_mut().enumerate() {
                 line["rank"] = json!(rank);
+                line["performance_period"] = json!({ "start_date": null, "end_date": day, "date_type": "service_date" });
             }
         }
         Fake {
@@ -131,7 +132,7 @@ impl Fake {
         if let Some(status) = self.firm
             && !request.headers.iter().any(|(name, _)| name == "X-Company-Id")
         {
-            return Answer::new(status, r#"{"error":"forbidden","message":"X-Company-Id is required"}"#);
+            return Answer::new(status, r#"{"error":"refused","message":"X-Company-Id is required"}"#);
         }
         // Every rule of the filter holds (Pennylane's filter is a list of rules, all of them).
         let filtered = |items: &[Value]| -> Vec<Value> {
@@ -159,7 +160,10 @@ impl Fake {
             "/customer_invoices" => {
                 // Its lines never in the invoice: their address there, and twenty at
                 // most beside the list, by the invoice's id, when they are asked.
-                let mut list = self.list(&filtered(&self.invoices), &request.url);
+                // An invoice made from imported entries is left out unless asked for.
+                let imported = url::query_value(&request.url, "include_invoices_created_from_ledger_entries").as_deref() == Some("true");
+                let shown: Vec<Value> = filtered(&self.invoices).into_iter().filter(|i| imported || i["from_entries"] != true).collect();
+                let mut list = self.list(&shown, &request.url);
                 let mut beside = json!({});
                 for item in list["items"].as_array_mut().unwrap() {
                     let id = item["id"].to_string();
@@ -274,9 +278,9 @@ fn a_firm_s_token_asks_which_company() {
 }
 
 /// A firm's token without its company's number (D1 of 29 December 2026):
-/// said for what it is, whether Pennylane answers `/me` without a company or
-/// refuses it, and nothing kept. With the number: sent with every request,
-/// from the first, and kept.
+/// said for what it is, whether Pennylane refuses `/me` (400, as its page of
+/// the firms' API says) or answers it without a company, and nothing kept.
+/// With the number: sent with every request, from the first, and kept.
 #[test]
 fn a_firm_s_token_needs_its_company_s_number() {
     let fake = Rc::new(RefCell::new(Fake::company()));
@@ -285,19 +289,27 @@ fn a_firm_s_token_needs_its_company_s_number() {
     let reply = h.sign_in_with::<Pennylane>("en", None, &[("token", TOKEN)]);
     assert_eq!(reply["problem"]["kind"], "refused", "{reply}");
     assert!(reply["problem"]["detail"].as_str().unwrap().contains("accounting firm") && h.secret.is_none(), "{reply}");
-    for status in [400, 403, 404, 422] {
+    for status in [400, 404, 422] {
         let fake = Rc::new(RefCell::new(Fake::company()));
         fake.borrow_mut().firm = Some(status);
         let mut h = host(&fake);
         let reply = h.sign_in_with::<Pennylane>("en", None, &[("token", TOKEN), ("username", " ")]);
         assert!(reply["problem"]["detail"].as_str().unwrap_or_default().contains("accounting firm") && h.secret.is_none(), "{status}: {reply}");
-        // Pasted with a space: read all the same.
-        let reply = h.sign_in_with::<Pennylane>("en", None, &[("token", TOKEN), ("username", "501 ")]);
+        // Pasted with a space, or a zero before: read all the same.
+        let reply = h.sign_in_with::<Pennylane>("en", None, &[("token", TOKEN), ("username", "0501 ")]);
         assert_eq!(reply, json!({ "signed_in": true }), "{status}");
         assert_eq!(kept(&h), json!({ "t": TOKEN, "c": "501" }));
         fake.borrow_mut().seen.clear();
         assert_eq!(refresh(&mut h, None, &[])["invoices"]["whole"], true);
         assert!(fake.borrow().seen.iter().all(|r| r.headers.iter().any(|(n, v)| n == "X-Company-Id" && v == "501")), "every request names the company");
+    }
+    // A permission missing (403) is said in Pennylane's words, never taken for a firm's.
+    for number in ["", "501"] {
+        let fake = Rc::new(RefCell::new(Fake::company()));
+        fake.borrow_mut().instead.push(("/me".into(), 403, r#"{"error":"forbidden","message":"Missing permission"}"#.into(), Vec::new()));
+        let reply = host(&fake).sign_in_with::<Pennylane>("en", None, &[("token", TOKEN), ("username", number)]);
+        let detail = reply["problem"]["detail"].as_str().unwrap_or_default();
+        assert!(reply["problem"]["kind"] == "refused" && detail.contains("Missing permission") && !detail.contains("accounting firm"), "{number}: {reply}");
     }
     // The token itself refused: a sign-in problem, never taken for a firm's.
     let fake = Rc::new(RefCell::new(Fake::company()));
@@ -553,7 +565,93 @@ fn lines_of_another_shape_are_never_kept_in_part() {
     assert!(reply["problem"].is_null() && reply["invoices"]["whole"] == true, "{reply}");
     assert!(reply["invoices"]["items"][0].get("lines").is_none_or(|lines| lines == &json!([])), "{reply}");
     let memo: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
-    assert_eq!(memo["details"]["1001"], NOW, "asked again a day later");
+    assert_eq!(memo["details"]["1001/lines"], NOW, "asked again a day later");
+}
+
+/// Each detail for itself: the payments' days refused, the lines are read and
+/// handed all the same, that day and at every reading of it; and the other way round.
+#[test]
+fn a_detail_refused_never_empties_the_other() {
+    for (refused, mark) in [("matched_transactions", "1001/payments"), ("invoice_lines", "1001/lines")] {
+        let fake = Rc::new(RefCell::new(Fake::company()));
+        {
+            let mut f = fake.borrow_mut();
+            f.invoices = vec![invoice(1001, json!({ "status": "paid", "paid": true, "invoice_lines": many_lines(25) }))];
+            f.instead.push((format!("/customer_invoices/1001/{refused}"), 404, r#"{"error":"Not found"}"#.into(), Vec::new()));
+        }
+        let mut host = signed_in(&fake, "");
+        let mut memo: Option<String> = None;
+        for n in 0..3 {
+            let (reply, _) = counted(&fake, &mut host, memo.as_deref(), &["1001"]);
+            let item = &reply["invoices"]["items"][0];
+            let (lines, days) = (item["lines"].as_array().map_or(0, Vec::len), item["paid_on"].as_array().map_or(0, Vec::len));
+            assert_eq!((lines, days), if refused == "invoice_lines" { (0, 1) } else { (25, 0) }, "reading {n}: {reply}");
+            memo = reply["memo"].as_str().map(str::to_string).or(memo);
+            let kept: Value = serde_json::from_str(memo.as_deref().unwrap()).unwrap();
+            assert_eq!(kept["details"], json!({ mark: NOW }), "that one alone, asked once");
+            host.now += 3600;
+        }
+        let asked = fake.borrow().seen.iter().filter(|r| r.url.contains(&format!("/1001/{refused}?"))).count();
+        assert_eq!(asked, 1, "not before a day");
+    }
+}
+
+/// Texts longer than Sioul reads are cut before they are handed: one of them
+/// would have Sioul refuse the whole reply, and the read stand still for good.
+#[test]
+fn texts_too_long_are_cut_and_never_stop_the_read() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    let long = "é".repeat(3_000);
+    fake.borrow_mut().invoices = vec![invoice(1001, json!({ "label": long, "external_reference": long, "currency": "euros", "public_file_url": format!("https://app.pennylane.com/{}", "a".repeat(3_000)), "invoice_lines": [{ "label": long, "description": long, "unit": long, "vat_rate": long }] })), invoice(1002, json!({}))];
+    let reply = refresh(&mut signed_in(&fake, ""), None, &[]);
+    assert_eq!(reply["invoices"]["whole"], true, "{reply}");
+    let item = &reply["invoices"]["items"][0];
+    let length = |text: &Value| text.as_str().unwrap().chars().count();
+    for text in [&item["label"], &item["external_reference"], &item["lines"][0]["label"], &item["lines"][0]["unit"], &item["lines"][0]["vat"]] {
+        assert_eq!(length(text), sioul_extension::MOST_TEXT);
+    }
+    assert_eq!(length(&item["lines"][0]["description"]), sioul_extension::MOST_NOTE);
+    assert!(item.get("file").is_none() && item.get("currency").is_none(), "an address too long, a currency that is none: left out");
+    assert!(reply["invoices"]["items"][1].get("file").is_some());
+}
+
+/// The invoices Pennylane made from imported entries, which it leaves out
+/// unless asked, are read too: by the whole read, and by their ids.
+#[test]
+fn the_imported_invoices_are_read_too() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    fake.borrow_mut().invoices.push(invoice(1005, json!({ "from_entries": true })));
+    let mut host = signed_in(&fake, "");
+    let first = refresh(&mut host, None, &[]);
+    assert_eq!(first["invoices"]["listed"], json!(["1001", "1002", "1003", "1004", "1005"]));
+    host.now += 3600;
+    let later = refresh(&mut host, first["memo"].as_str(), &["1005"]);
+    assert_eq!(later["invoices"]["items"][0]["id"], "1005", "{later}");
+}
+
+/// Invoices whose details cost more than was counted for them (105 lines:
+/// two pages, then their payments) never hold a refresh back: those read
+/// before the requests were spent count, and the next goes on after them.
+#[test]
+fn long_invoices_changed_or_wanted_move_on_at_every_refresh() {
+    let fake = Rc::new(RefCell::new(Fake::company()));
+    let ids: Vec<u64> = (6001..6061).collect();
+    fake.borrow_mut().invoices = ids.iter().map(|id| invoice(*id, json!({ "status": "paid", "paid": true, "invoice_lines": many_lines(105) }))).collect();
+    let mut host = signed_in(&fake, "");
+    let (_, memo) = until_done(&fake, &mut host, None, 4);
+    fake.borrow_mut().invoice_changes = ids.iter().map(|id| json!({ "id": id, "operation": "update", "processed_at": format!("2026-12-14T11:{:02}:00Z", id - 6001) })).collect();
+    host.now = NOW + 3 * 3600;
+    let (replies, memo) = until_done(&fake, &mut host, memo, 4);
+    let handed: std::collections::BTreeSet<String> = handed(&replies).into_iter().collect();
+    assert_eq!(handed.len(), 60, "in {} refreshes", replies.len());
+    assert!(replies.iter().flat_map(|r| r["invoices"]["items"].as_array().cloned().unwrap_or_default()).all(|i| i["lines"].as_array().map(Vec::len) == Some(105)));
+    // The files wanted, within their thirty requests: nine read, the tenth the first of the next refresh.
+    let wanted: Vec<String> = ids[..12].iter().map(u64::to_string).collect();
+    let wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
+    host.now += 3600;
+    let (reply, _) = counted(&fake, &mut host, memo.as_deref(), &wanted);
+    let kept: Value = serde_json::from_str(reply["memo"].as_str().unwrap()).unwrap();
+    assert_eq!(kept["wanted_after"], "6009", "{kept}");
 }
 
 /// The stand-in server's company, a long history: 130 customers and 600
@@ -576,8 +674,14 @@ fn the_stand_in_s_company_is_read_whole() {
         assert_eq!((text(&got["number"]), text(&got["state"]), text(&got["total"]), text(&got["currency"])), (text(&given["invoice_number"]), text(&given["status"]), text(&given["currency_amount"]), text(&given["currency"])));
         assert_eq!(got["lines"].as_array().unwrap().len(), given["invoice_lines"].as_array().unwrap().len(), "{}", got["id"]);
         assert_eq!(got["lines"].as_array().unwrap().last().unwrap()["label"], given["invoice_lines"].as_array().unwrap().last().unwrap()["label"]);
-        let days: Vec<String> = given["matched_transactions"].as_array().unwrap().iter().map(|t| text(&t["date"])).collect();
-        assert_eq!(got.get("paid_on").and_then(Value::as_array).map_or(0, Vec::len), days.len(), "{}", got["id"]);
+        let days: std::collections::BTreeSet<String> = given["matched_transactions"].as_array().unwrap().iter().map(|t| text(&t["date"])).collect();
+        let paid_on: Vec<String> = got.get("paid_on").and_then(Value::as_array).map_or_else(Vec::new, |all| all.iter().map(text).collect());
+        // Asked for a paid invoice alone; a draft's or an archived one's are none.
+        assert_eq!(paid_on, days.into_iter().collect::<Vec<_>>(), "{}", got["id"]);
+        assert_eq!((text(&got["before_tax"]), text(&got["tax"])), (text(&given["currency_amount_before_tax"]), text(&given["currency_tax"])), "{}", got["id"]);
+        let left = if given["currency"] == "EUR" { text(&given["remaining_amount_with_tax"]) } else { String::new() };
+        assert_eq!(text(&got["left"]), left, "what is left says no currency: {}", got["id"]);
+        assert_eq!((text(&got["service_from"]), text(&got["service_to"])), (text(&given["date"]), text(&given["date"])));
         let draft = given["draft"] == true;
         assert_eq!(got.get("file").is_some(), !draft, "a draft's PDF is never fetched: {}", got["id"]);
     }
@@ -856,7 +960,20 @@ fn one_invoice_whose_detail_is_refused_is_kept_without_it() {
         }
     }
     let kept: Value = serde_json::from_str(memo.as_deref().unwrap()).unwrap();
-    assert_eq!(kept["details"]["5015"], NOW, "marked, with when");
+    assert_eq!(kept["details"], json!({ "5015/payments": NOW }), "marked, with when");
+    // A day later, neither changed nor wanted, and still refused: asked again once, marked again.
+    let mut other = signed_in(&fake, "");
+    other.now = NOW + DAY_LATER;
+    let before = fake.borrow().seen.len();
+    let (still, _) = counted(&fake, &mut other, memo.as_deref(), &[]);
+    let asked = |before: usize| fake.borrow().seen[before..].iter().filter(|r| r.url.contains("/5015/matched_transactions")).count();
+    assert_eq!(asked(before), 1, "asked again of its own accord");
+    let marked: Value = serde_json::from_str(still["memo"].as_str().unwrap()).unwrap();
+    assert_eq!(marked["details"], json!({ "5015/payments": NOW + DAY_LATER }));
+    other.now += 3600;
+    let before = fake.borrow().seen.len();
+    counted(&fake, &mut other, still["memo"].as_str(), &[]);
+    assert_eq!(asked(before), 0, "not twice in a day");
     // Within the day: not asked again, even wanted.
     host.now = NOW + 3600;
     let before = fake.borrow().seen.len();
