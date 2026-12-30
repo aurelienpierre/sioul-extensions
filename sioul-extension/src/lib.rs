@@ -212,6 +212,12 @@ pub struct Call {
     /// none, and from a Sioul before 14 December 2026, which sends no such key.
     #[serde(default)]
     pub wanted_files: Vec<String>,
+    /// On a `refresh` call: this extension's own issues still open on this
+    /// device ([`RefreshReply::issue`]), and what Sioul filed of its calls;
+    /// 16 at most, never another's. Empty when there are none, and from a
+    /// Sioul before 0.8.0, which sends no such key.
+    #[serde(default)]
+    pub issues: Vec<KnownIssue>,
 }
 
 impl Call {
@@ -286,6 +292,63 @@ impl Problem {
     pub fn new(kind: ProblemKind, detail: impl Into<String>) -> Self {
         Self { kind, detail: detail.into() }
     }
+}
+
+/// How much an issue matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Severity {
+    Warning,
+    Error,
+}
+
+/// One thing that does not work and needs fixing, by whoever maintains the
+/// extension or by the person: Sioul lists it in Settings ▸ Problems, sealed
+/// on the device, and hands it to the person's agent (Sioul's
+/// docs/extensions.md, "Issues"). It is no message to the person: what they
+/// must do is a [`Problem`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Issue {
+    /// Its own word, always the same for one cause: lower-case letters,
+    /// digits and `-`, 48 at most ([`Issue::new`] makes one so).
+    pub code: String,
+    pub severity: Severity,
+    /// One line in English naming the step and the cause (the status, the
+    /// field that was empty), never a value; Sioul keeps 200 characters.
+    pub words: String,
+    /// The service's ids of the things it touches, [`MOST_ISSUE_TOUCHES`] at most.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub touches: Vec<String>,
+    /// Whether the next refresh tries again by itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub retries: bool,
+}
+
+/// The most issues Sioul takes from one reply (it counts the others), and
+/// the most things one touches.
+pub const MOST_ISSUES: usize = 4;
+pub const MOST_ISSUE_TOUCHES: usize = 8;
+
+impl Issue {
+    pub fn new(code: &str, severity: Severity, words: impl Into<String>) -> Self {
+        let code = code.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).take(48).collect();
+        Self { code, severity, words: words.into(), touches: Vec::new(), retries: false }
+    }
+}
+
+/// An issue Sioul already holds of this extension ([`Call::issues`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct KnownIssue {
+    pub code: String,
+    /// Since when it is open (RFC 3339, UTC), and how many times it was met.
+    #[serde(default)]
+    pub since: String,
+    #[serde(default)]
+    pub count: u64,
+    /// `extension` when the extension filed it, `sioul` when Sioul did (a
+    /// call that stopped, a [`Problem`]).
+    #[serde(default)]
+    pub by: String,
 }
 
 /// The reply to a `sign-in` call.
@@ -711,9 +774,21 @@ pub struct RefreshReply {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
     pub problem: Option<Problem>,
+    /// All that does not work now and needs fixing, [`MOST_ISSUES`] at most:
+    /// one said before and no longer here is closed, unless the reply
+    /// carries a `problem`. Left out of the JSON when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<Issue>,
 }
 
 impl RefreshReply {
+    /// The same reply, with an issue filed ([`Issue`]).
+    #[must_use]
+    pub fn issue(mut self, code: &str, severity: Severity, words: impl Into<String>) -> Self {
+        self.issues.push(Issue::new(code, severity, words));
+        self
+    }
+
     pub fn problem(kind: ProblemKind, detail: impl Into<String>) -> Self {
         Self { problem: Some(Problem::new(kind, detail)), ..Self::default() }
     }
@@ -816,6 +891,13 @@ impl Serialize for Refreshed {
 }
 
 impl Refreshed {
+    /// The same reply, with an issue filed ([`Issue`]).
+    #[must_use]
+    pub fn issue(mut self, code: &str, severity: Severity, words: impl Into<String>) -> Self {
+        self.reply = self.reply.issue(code, severity, words);
+        self
+    }
+
     pub fn problem(kind: ProblemKind, detail: impl Into<String>) -> Self {
         Self { reply: RefreshReply::problem(kind, detail), ..Self::default() }
     }
@@ -1218,6 +1300,16 @@ mod tests {
     }
 
     /// A refresh call may carry the files Sioul wants again, a sign-in call a token.
+    #[test]
+    fn an_issue_is_filed_beside_what_a_reply_brings() {
+        let reply = serde_json::to_value(Refreshed::default().issue("Feed refused", Severity::Error, "the feed: HTTP 406").issue("slow", Severity::Warning, "")).unwrap();
+        assert_eq!(reply["issues"], json!([{ "code": "feed-refused", "severity": "error", "words": "the feed: HTTP 406" }, { "code": "slow", "severity": "warning", "words": "" }]));
+        assert_eq!(serde_json::to_value(RefreshReply::default()).unwrap().get("issues"), None, "nothing to say, no key");
+        let call: Call = serde_json::from_str(r#"{"interface":1,"call":"refresh","issues":[{"code":"slow","since":"2026-12-30T08:00:00Z","count":3,"by":"extension"}]}"#).unwrap();
+        assert_eq!((call.issues[0].code.as_str(), call.issues[0].count), ("slow", 3));
+        assert!(serde_json::from_str::<Call>(r#"{"interface":1,"call":"refresh"}"#).unwrap().issues.is_empty(), "a Sioul before them sends none");
+    }
+
     #[test]
     fn a_call_may_carry_wanted_files_and_a_token() {
         let call: Call = serde_json::from_str(r#"{"interface":1,"call":"refresh","wanted_files":["inv-1","inv-2"]}"#).unwrap();
