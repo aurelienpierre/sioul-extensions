@@ -25,8 +25,9 @@ use jiff::tz::TimeZone;
 use serde_json::Value;
 use sioul_extension::ical;
 
-/// The most occurrences one series gives; more are cut (and logged).
-pub const MAX_OCCURRENCES: usize = 400;
+/// The most occurrences one series gives; more are cut (and logged). Past the
+/// window's 425 days: a daily series is whole.
+pub const MAX_OCCURRENCES: usize = 500;
 /// The zone of a time written without one, when the calendar names none.
 const DEFAULT_ZONE: &str = "Europe/Paris";
 

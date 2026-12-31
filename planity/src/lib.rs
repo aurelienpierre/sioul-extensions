@@ -22,8 +22,8 @@
 //! bookings still come, and nothing is removed (no `period`): degraded, never
 //! destructive.
 //!
-//! **The history**: each refresh reads a window, sixty days back to a hundred
-//! and twenty ahead; from the first refresh on a device (and the first after
+//! **The history**: each refresh reads a window, sixty days back to a year
+//! ahead (three hundred and sixty-five days, since 0.2.6); from the first refresh on a device (and the first after
 //! each sign-in), and again a week after the last, the refreshes also read
 //! the whole past, two years back (`HISTORY_DAYS`), one piece of whole days
 //! each (`PIECE`, within `DOCUMENTS` with the window: Sioul's interpreter
@@ -72,10 +72,11 @@ sioul_extension::export!(Planity);
 pub const API_KEY: &str = "AIzaSyDrSE1PzMwLKyhEvh2x8eV7s1NYwKGRC5Q";
 
 const PRODUCT: &str = concat!("planity ", env!("CARGO_PKG_VERSION"));
-/// The window read each refresh: sixty days back, a hundred and twenty ahead
-/// (within the interface's four-hundred-day cap).
+/// The window read each refresh: sixty days back, a year ahead (a hundred and
+/// twenty days until 0.2.5). The period handed back, now to its end, stays
+/// within the interface's four-hundred-day cap.
 const BEFORE_DAYS: i64 = 60;
-const AHEAD_DAYS: i64 = 120;
+const AHEAD_DAYS: i64 = 365;
 /// The whole past: two years back, read from the first refresh on a device
 /// (and the first after each sign-in), then again once a week, so that the
 /// history comes back into a calendar that lost it (another calendar chosen
