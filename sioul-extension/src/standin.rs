@@ -24,6 +24,10 @@ pub struct StandIn {
     pub secret: Option<String>,
     /// The keyring refuses with this word (`keyring`): its secret neither read nor kept.
     pub secret_refused: Option<String>,
+    /// The signing key kept (its PEM). The stand-in signs nothing real: see [`StandIn::signed`].
+    pub key: Option<String>,
+    /// Why the next refreshes run (`person`, `mail`); none: Sioul's own rhythm.
+    pub because: Option<String>,
     /// What the person does on the sign-in page; none: `page` says, or no sign-in may be asked.
     pub sign_in: Option<SignIn>,
     /// What the person does on the page opened, given its address (a return that carries its `state`).
@@ -50,7 +54,7 @@ pub struct StandIn {
 impl StandIn {
     /// A stand-in at `now`, whose web answers nothing (status 0 would not read: every request is refused).
     pub fn new(now: i64) -> Self {
-        Self { now, hosts: Vec::new(), web: Box::new(|_| Answer::new(599, "")), asked: Vec::new(), secret: None, secret_refused: None, sign_in: None, page: None, drawn: 0, opened: Vec::new(), log: Vec::new(), hidden: Vec::new(), memo: None, brought: None, tick: 0 }
+        Self { now, hosts: Vec::new(), web: Box::new(|_| Answer::new(599, "")), asked: Vec::new(), secret: None, secret_refused: None, key: None, because: None, sign_in: None, page: None, drawn: 0, opened: Vec::new(), log: Vec::new(), hidden: Vec::new(), memo: None, brought: None, tick: 0 }
     }
 
     /// A `refresh` call, run as Sioul's engine runs one: the memo kept is
@@ -64,6 +68,9 @@ impl StandIn {
         let mut call = json!({ "interface": crate::INTERFACE, "call": "refresh", "lang": lang, "memo": self.memo });
         if let Some(brought) = &self.brought {
             call["brought"] = json!(brought);
+        }
+        if let Some(why) = &self.because {
+            call["asked"] = json!(why);
         }
         let call = call.to_string();
         assert!(call.len() <= crate::MOST_CALL, "a call of {} bytes: Sioul would not make it", call.len());
@@ -97,6 +104,17 @@ impl StandIn {
         let fields: serde_json::Map<String, Value> = credentials.iter().map(|(kind, value)| ((*kind).to_string(), Value::String((*value).to_string()))).collect();
         let call = json!({ "interface": crate::INTERFACE, "call": "sign-in", "lang": lang, "choice": choice, "credentials": fields });
         serde_json::from_str(&crate::run::<E>(self, call.to_string().as_bytes())).unwrap_or(Value::Null)
+    }
+
+    /// The `sign-in` call Sioul makes after a `choose` reply: the choice alone, never the form's values again.
+    pub fn choose<E: crate::Extension>(&mut self, lang: &str, choice: &str) -> Value {
+        let call = json!({ "interface": crate::INTERFACE, "call": "sign-in", "lang": lang, "choice": choice });
+        serde_json::from_str(&crate::run::<E>(self, call.to_string().as_bytes())).unwrap_or(Value::Null)
+    }
+
+    /// The stand-in's signature of `text`: a mark that tells the text signed, never a real signature.
+    pub fn signed(text: &str) -> String {
+        crate::url::base64url_encode(format!("signed:{}", text.len()).as_bytes())
     }
 
     fn checked(&self, request: &Request) -> Result<(), Refused> {
@@ -148,7 +166,21 @@ impl Host for StandIn {
 
     fn forget_secret(&mut self) -> Result<(), Refused> {
         self.secret = None;
+        self.key = None;
         forms::done(&json!({ "forgotten": true }))
+    }
+
+    fn keep_key(&mut self, pem: &str) -> Result<(), Refused> {
+        // As strict as Sioul on the PEM's form: its marks on lines of their own.
+        if !(pem.starts_with("-----BEGIN PRIVATE KEY-----\n") || pem.starts_with("-----BEGIN RSA PRIVATE KEY-----\n")) || !pem.trim_end().ends_with("PRIVATE KEY-----") || pem.contains(' ') && pem.lines().any(|l| !l.starts_with("-----") && l.contains(' ')) {
+            return forms::done(&json!({ "refused": "form" }));
+        }
+        self.key = Some(pem.to_string());
+        forms::done(&json!({ "kept": true }))
+    }
+
+    fn sign(&mut self, text: &str) -> Result<Option<String>, Refused> {
+        forms::sign_answer(&json!({ "signature": self.key.as_ref().map(|_| Self::signed(text)) }))
     }
 
     fn sign_in(&mut self, open: &str, watch: &str) -> Result<SignIn, Refused> {

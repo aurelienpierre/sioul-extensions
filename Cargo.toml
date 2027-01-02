@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 [workspace]
 resolver = "3"
-members = ["sioul-extension", "skolengo", "planity", "github", "garmin", "pennylane"]
+members = ["sioul-extension", "skolengo", "planity", "github", "garmin", "pennylane", "enable-banking"]
 
 [workspace.package]
 edition = "2024"

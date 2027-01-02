@@ -21,6 +21,7 @@
 //!   runs against a stand-in host ([`standin`]), for tests on recorded answers.
 
 pub mod ical;
+pub mod money;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod standin;
 pub mod tasks;
@@ -31,6 +32,7 @@ pub mod wasm;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub use money::{Balance, MOST_MONEY_LINES, MOST_MONEY_SETS, MOST_REFS, MoneyLine, MoneySet};
 pub use tasks::{Area, MOST_CALL, MOST_ITEMS, MOST_MEMO, MOST_TASK_SETS, Task, TaskSet, TaskState, Why, memo_weight, real_day};
 
 /// The version of Sioul's interface this crate speaks.
@@ -144,6 +146,13 @@ pub trait Host {
     fn keep_secret(&mut self, secret: &str) -> Result<(), Refused>;
     /// Forgets the secret.
     fn forget_secret(&mut self) -> Result<(), Refused>;
+    /// Keeps the person's own application's RSA private key (PEM), for a
+    /// service that signs each request: Sioul keeps it beside the secret and
+    /// never hands it back ([`Host::sign`]). A Sioul before 0.7.0 refuses it (`form`).
+    fn keep_key(&mut self, pem: &str) -> Result<(), Refused>;
+    /// `text` signed with the key kept (RS256), in URL-safe base64 without
+    /// padding, as a JSON Web Token carries it; none when no key is kept.
+    fn sign(&mut self, text: &str) -> Result<Option<String>, Refused>;
     /// Shows `open`, and gives back the address the service returned to
     /// once it begins with `watch`; only during a sign-in call.
     fn sign_in(&mut self, open: &str, watch: &str) -> Result<SignIn, Refused>;
@@ -212,12 +221,22 @@ pub struct Call {
     /// none, and from a Sioul before 14 December 2026, which sends no such key.
     #[serde(default)]
     pub wanted_files: Vec<String>,
+    /// On a `refresh` call: why it runs when it is not Sioul's own rhythm
+    /// (`mail`, a mail that woke it; `person`, the person asked); none: its
+    /// own rhythm, or a Sioul before 0.7.0.
+    #[serde(default)]
+    pub asked: Option<String>,
 }
 
 impl Call {
     /// Whether the set `id` is brought: named in `brought`, or every set when the call names none.
     pub fn brings(&self, id: &str) -> bool {
         self.brought.as_ref().is_none_or(|ids| ids.iter().any(|one| one == id))
+    }
+
+    /// Whether the person asked for this refresh (a sign-in, a choice of where its data goes, Refresh).
+    pub fn by_person(&self) -> bool {
+        self.asked.as_deref() == Some("person")
     }
 
     /// Whether Sioul speaks French now.
@@ -634,7 +653,7 @@ fn cleaned(text: &str, lines: bool) -> String {
 }
 
 /// A shown text, cleaned and cut to `most` characters.
-fn cut(text: &str, most: usize, lines: bool) -> String {
+pub(crate) fn cut(text: &str, most: usize, lines: bool) -> String {
     let text = cleaned(text, lines);
     if text.chars().count() <= most {
         return text;
@@ -749,6 +768,9 @@ pub struct Refreshed {
     /// readings of the body's charge, one a day ([`MOST_READINGS`] at most,
     /// each day once). Left out of the JSON when there are none.
     pub readings: Vec<Reading>,
+    /// Only for an extension whose manifest says it brings `money`: one set
+    /// per account ([`MOST_MONEY_SETS`] at most). Left out of the JSON when there are none.
+    pub money: Vec<MoneySet>,
 }
 
 /// The most days of readings a reply holds (Sioul's `reply::MOST_READINGS`).
@@ -810,6 +832,9 @@ impl Serialize for Refreshed {
         }
         if !self.readings.is_empty() {
             reply["readings"] = serde_json::to_value(&self.readings).map_err(S::Error::custom)?;
+        }
+        if !self.money.is_empty() {
+            reply["money"] = serde_json::to_value(&self.money).map_err(S::Error::custom)?;
         }
         reply.serialize(serializer)
     }
@@ -905,6 +930,11 @@ pub mod forms {
     pub fn secret_answer(answer: &Value) -> Result<Option<String>, Refused> {
         refusal(answer)?;
         Ok(answer["secret"].as_str().map(str::to_string))
+    }
+
+    pub fn sign_answer(answer: &Value) -> Result<Option<String>, Refused> {
+        refusal(answer)?;
+        Ok(answer["signature"].as_str().map(str::to_string))
     }
 
     pub fn done(answer: &Value) -> Result<(), Refused> {

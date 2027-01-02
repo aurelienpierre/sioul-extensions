@@ -16,7 +16,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-all="skolengo planity github garmin pennylane"
+all="skolengo planity github garmin pennylane enable-banking"
 names=${*:-$all}
 target=wasm32-unknown-unknown
 if [ ! -d "$(rustc --print target-libdir --target "$target" 2>/dev/null)" ]; then
@@ -34,7 +34,8 @@ for id in $names; do
     version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$id/Cargo.toml" | head -n 1)
     cargo build --locked --release --target "$target" -p "$id"
     file="$id-$version.wasm"
-    cp "$built/$target/release/$id.wasm" "$out/$file"
+    # Rust names a crate's file with `_` where its id has `-`.
+    cp "$built/$target/release/$(echo "$id" | tr - _).wasm" "$out/$file"
     (cd "$out" && sha256sum "$file") >> "$out/SHA256SUMS.new"
 done
 mv "$out/SHA256SUMS.new" "$out/SHA256SUMS"

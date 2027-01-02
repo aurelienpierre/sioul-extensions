@@ -55,6 +55,14 @@ impl Host for Sioul {
         forms::done(&ask(secret, &json!({ "forget": true })))
     }
 
+    fn keep_key(&mut self, pem: &str) -> Result<(), Refused> {
+        forms::done(&ask(secret, &json!({ "keep_key": pem })))
+    }
+
+    fn sign(&mut self, text: &str) -> Result<Option<String>, Refused> {
+        forms::sign_answer(&ask(secret, &json!({ "sign": text })))
+    }
+
     fn sign_in(&mut self, open: &str, watch: &str) -> Result<SignIn, Refused> {
         forms::sign_in_answer(&ask(sign_in, &json!({ "open": open, "watch": watch })))
     }
