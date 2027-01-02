@@ -103,8 +103,10 @@ pub fn within(seen: &mut BTreeMap<String, Seen>, most: usize) {
         let Some(last) = last else { continue };
         let after = number(&last).map(|n| ical::rfc3339((n + 1) * 86_400)[..10].to_string()).unwrap_or_default();
         for (id, lines) in &mut all {
+            let before = lines.len();
             lines.retain(|l| (l.first != l.day) != moved || l.day > last);
-            if let Some(one) = seen.get_mut(id) {
+            // An account that lost nothing still knows all its days.
+            if let Some(one) = seen.get_mut(id).filter(|_| lines.len() < before) {
                 *one = Seen::of(one.f.clone().max(after.clone()), lines);
             }
         }
@@ -419,6 +421,17 @@ mod tests {
         let text = serde_json::to_string(&seen).unwrap();
         assert!(text.len() < 50_500 && seen["a1"].lines().len() > 500, "{}", text.len());
         assert!(seen["a1"].lines().iter().all(|l| l.day >= seen["a1"].f) && seen["a1"].f.as_str() > "2026-10-01");
+        // A quiet account beside a busy one loses nothing, nor its payment that moves again.
+        let shop = |on: &str| one("", on, "5.00", "DBIT", &["CB SHOP"]);
+        let mut quiet = Seen::default();
+        ids(&[shop("2026-11-07")], &mut quiet);
+        ids(&[shop("2026-11-09")], &mut quiet);
+        let mut busy = Seen::default();
+        read(&all, &mut busy);
+        let mut both = BTreeMap::from([("a1".to_string(), quiet), ("a2".to_string(), busy)]);
+        within(&mut both, 20_000);
+        assert!(both["a2"].f.as_str() > "2026-11-11");
+        assert_eq!(ids(&[shop("2026-11-11")], both.get_mut("a1").unwrap()), ["a1/2026-11-07/-5.00/1"]);
         // Moved lines alone: they go too, rather than a reply Sioul would refuse whole.
         let moved: Vec<Line> = (0..3000).map(|i| Line { day: format!("2026-{:02}-{:02}", 10 + i % 2, 1 + i % 28), amount: format!("-{i}.01"), words: hash(""), first: "2026-09-30".into(), rank: 1 }).collect();
         let mut only = BTreeMap::from([("a1".to_string(), Seen::of(String::new(), &moved))]);

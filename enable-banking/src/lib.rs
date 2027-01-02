@@ -135,6 +135,7 @@ impl Memo {
     fn problem(&self) -> Option<Problem> {
         let (word, detail) = self.p.as_ref()?;
         let kind = match word.as_str() {
+            "sign-in" => ProblemKind::SignIn,
             "refused" => ProblemKind::Refused,
             "changed" => ProblemKind::Changed,
             _ => ProblemKind::Unreachable,
@@ -145,9 +146,10 @@ impl Memo {
     fn says(&mut self, problem: Option<&Problem>) {
         self.p = problem.map(|p| {
             let word = match p.kind {
+                ProblemKind::SignIn => "sign-in",
                 ProblemKind::Refused => "refused",
                 ProblemKind::Changed => "changed",
-                _ => "unreachable",
+                ProblemKind::Unreachable => "unreachable",
             };
             (word.to_string(), p.detail.clone())
         });
@@ -187,7 +189,6 @@ impl Extension for EnableBanking {
         let (sets, stop) = read(&mut api, &kept, now, &mut memo.seen);
         let heard = api.heard;
         out.money = sets;
-        let mut ended = false;
         if let Some((which, stop)) = &stop {
             let kind = match stop {
                 Stop::Ended(_) => ProblemKind::SignIn,
@@ -201,15 +202,13 @@ impl Extension for EnableBanking {
                 // Nothing beside it: Sioul then stops calling until the person signs in again.
                 return Refreshed::problem(kind, stop.words());
             }
-            ended = kind == ProblemKind::SignIn;
             out.reply.problem = Some(Problem::new(kind, format!("account {which} of {}: {}", kept.accounts.len(), stop.words())));
         }
-        // A bank that answered was asked, whatever it said; offline, the next call asks again. A
-        // permission that ended between two accounts is asked again at once, to be said alone.
+        // A bank that answered was asked, whatever it said; offline, the next call asks again.
         if heard {
-            memo.l = if ended { 0 } else { now };
+            memo.l = now;
             memo.w = if matches!(stop, Some((_, Stop::Busy))) { now + WAIT } else { 0 };
-            memo.says(out.reply.problem.as_ref().filter(|_| !ended));
+            memo.says(out.reply.problem.as_ref());
             lines::within(&mut memo.seen, SEEN_BYTES);
             out.memo = serde_json::to_string(&memo).ok();
             // The renewal is handed by the call that follows in a minute, which asks the bank
@@ -589,30 +588,22 @@ fn account_read(api: &mut Api, kept: &Kept, account: &Account, now: i64, today: 
 /// transaction with a reference that an earlier page gave whole already is that one again.
 fn pages(api: &mut Api, path: &str, query: &[(&str, &str)], most: usize) -> Result<Option<Vec<Value>>, Stop> {
     let mut all: Vec<Value> = Vec::new();
-    // Where each reference was given: only those of one reference are compared, for a long
-    // history compared whole would pass the steps Sioul allows a call.
-    let mut given: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // Each transaction that has a reference, whole, and the page that gave it first: looked up
+    // rather than compared with every other, which a long history would pay in more steps
+    // than Sioul allows a call.
+    let mut given: BTreeMap<String, usize> = BTreeMap::new();
     let mut next: Option<String> = None;
-    for _ in 0..most.max(1) {
+    for turn in 0..most.max(1) {
         let mut query = query.to_vec();
         if let Some(key) = &next {
             query.push(("continuation_key", key));
         }
         let mut answer = api.get(path, &query)?;
         match answer["transactions"].take() {
-            Value::Array(page) => {
-                let before = all.len();
-                for one in page {
-                    if let Some(reference) = ["entry_reference", "transaction_id"].iter().find_map(|n| one[*n].as_str().filter(|r| !r.is_empty())) {
-                        let places = given.entry(reference.to_string()).or_default();
-                        if places.iter().any(|at| *at < before && all[*at] == one) {
-                            continue;
-                        }
-                        places.push(all.len());
-                    }
-                    all.push(one);
-                }
-            }
+            Value::Array(page) => all.extend(page.into_iter().filter(|one| {
+                let named = ["entry_reference", "transaction_id"].iter().any(|n| one[*n].as_str().is_some_and(|r| !r.is_empty()));
+                !named || *given.entry(one.to_string()).or_insert(turn) == turn
+            })),
             _ => return Err(Stop::Changed("accounts/transactions: an answer without transactions".into())),
         }
         match answer["continuation_key"].as_str().filter(|k| !k.is_empty()) {

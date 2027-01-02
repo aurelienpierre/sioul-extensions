@@ -338,12 +338,15 @@ fn one_account_refused_leaves_the_others() {
     e.borrow_mut().refusals = vec![("/transactions", 403, "")];
     let reply = s.refresh::<EnableBanking>("en");
     assert!(reply["problem"]["kind"] == "refused" && reply["money"].as_array().unwrap().len() == 1, "{reply}");
-    // The permission ends between two accounts: what was read stands, and the next call says it alone.
+    // The permission ends between two accounts: what was read stands, the bank is not asked
+    // again meanwhile, and the next read says it alone.
     e.borrow_mut().always = Some(("0000001/transactions", 401, "EXPIRED_SESSION"));
     let reply = by_person(&mut s);
     assert!(reply["problem"]["kind"] == "sign-in" && reply["money"].as_array().unwrap().len() == 1, "{reply}");
+    let quiet = a_minute_later(&mut s);
+    assert!(quiet["problem"]["kind"] == "sign-in" && quiet["tasks"][0]["items"].is_array(), "{quiet}");
     e.borrow_mut().always = Some(("/accounts/", 401, "EXPIRED_SESSION"));
-    s.now += 60;
+    s.now += 6 * 3600;
     let reply = s.refresh::<EnableBanking>("en");
     assert!(reply["problem"]["kind"] == "sign-in" && reply.get("money").is_none(), "{reply}");
 }
