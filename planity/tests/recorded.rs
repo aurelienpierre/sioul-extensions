@@ -478,9 +478,11 @@ fn a_refresh_merges_both_sources_into_one_busy_agenda() {
     unique.dedup();
     assert_eq!(unique.len(), uids.len(), "one UID per event");
     assert!(!uids.contains(&v(10)), "a booking past the window is left out");
-    // Both sources were read, the token minted first.
+    // Both sources were read: the feed, whose series count in what the past may take, then the
+    // documents, the token minted before them.
     let urls: Vec<&str> = host.asked.iter().map(|r| r.url.as_str()).collect();
-    assert!(urls[0].contains("securetoken.googleapis.com") && urls.iter().any(|u| u.ends_with(":runQuery")) && urls.iter().any(|u| u.contains("getCalendarIcalEvents")), "{urls:?}");
+    let asked = |of: &str| urls.iter().position(|url| url.contains(of));
+    assert!(asked("getCalendarIcalEvents") < asked("securetoken.googleapis.com") && asked("securetoken.googleapis.com") < asked(":runQuery") && asked("getCalendarIcalEvents").is_some(), "{urls:?}");
     // Nothing secret in the log; no TRANSP written (the door decides).
     for hidden in [REFRESH_B, KEY] {
         assert!(host.hidden.iter().any(|h| h == hidden) && !host.log_shows(hidden), "{hidden}: {:?}", host.log);
@@ -1442,30 +1444,76 @@ fn a_heavy_past_stays_within_sioul_s_bounds_its_oldest_left_out() {
     assert!(host.log.iter().any(|l| l.contains(&format!("{first_kept} of the oldest appointment(s) of the past left out"))), "{:?}", host.log);
 }
 
-/// On a whole read, the feed's series give their occurrences of the past
-/// too, each range its own bound: a daily series begun two and a half years
-/// ago gives its 500 oldest of the two years (cut, said in the log) and,
-/// whatever the past, every one of the window that a window read gives.
+/// A series without end, `n` invented for it, at `hour`, in the feed's words.
+fn endless(n: u32, hour: u32, rule: &str, cancelled: bool) -> String {
+    let (uid, status) = (v(n), if cancelled { "STATUS:CANCELLED\r\n" } else { "" });
+    format!("BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20240601T080000Z\r\nDTSTART;TZID=Europe/Paris:20240601T{hour:02}0000\r\nDTEND;TZID=Europe/Paris:20240601T{hour:02}3000\r\nSUMMARY:Institut Exemple - Pause\r\nRRULE:{rule}\r\n{status}X-PLANITY-CALENDAR-ID:-Cinvented0000000000\r\nX-PLANITY-DATA:{{\"sq\":\"{uid}\",\"id\":\"{uid}\",\"ca\":\"-Cinvented0000000000\",\"uat\":1717200000000}}\r\nEND:VEVENT\r\n")
+}
+
+/// The dates a reply gives of the series `n`.
+fn dates_of(reply: &Value, n: u32) -> BTreeSet<String> {
+    vevents(&unfolded(&reply["agendas"][0])).into_iter().filter_map(|(uid, _)| uid.strip_prefix(&format!("{}-", v(n))).map(str::to_string)).collect()
+}
+
+/// While the whole past is read, the feed's series give their dates of it
+/// too, a piece after another: a daily series begun two and a half years ago
+/// gives each day from two years back to the window's end, none missing,
+/// and every refresh the window's whole.
 #[test]
-fn a_series_gives_its_past_on_a_whole_read_without_crowding_the_window() {
-    let series = "BEGIN:VEVENT\r\nUID:-Vinvented0000004000\r\nDTSTAMP:20240601T080000Z\r\nDTSTART;TZID=Europe/Paris:20240601T120000\r\nDTEND;TZID=Europe/Paris:20240601T130000\r\nSUMMARY:Institut Exemple - Pause\r\nRRULE:FREQ=DAILY\r\nX-PLANITY-CALENDAR-ID:-Cinvented0000000000\r\nX-PLANITY-DATA:{\"sq\":\"-Vinvented0000004000\",\"id\":\"-Vinvented0000004000\",\"ca\":\"-Cinvented0000000000\",\"uat\":1717200000000}\r\nEND:VEVENT\r\nEND:VCALENDAR";
-    let feed = recorded("feed.ics").replace("END:VCALENDAR", series);
-    let occurrences = |reply: &Value| -> BTreeSet<String> { vevents(&unfolded(&reply["agendas"][0])).into_iter().map(|(uid, _)| uid).filter(|uid| uid.starts_with(&v(4000))).collect() };
+fn a_series_gives_its_whole_past_without_crowding_the_window() {
+    let feed = recorded("feed.ics").replace("END:VCALENDAR", &format!("{}END:VCALENDAR", endless(4000, 12, "FREQ=DAILY", false)));
     let window = {
         let mut host = stand_in(Scenario { feed: (200, feed.clone()), ..Scenario::default() });
         signed_in(&mut host);
-        occurrences(&refresh(&mut host, "en"))
+        dates_of(&refresh(&mut host, "en"), 4000)
     };
+    assert!(window.len() > 420 && window.contains("20271121"), "{}", window.len());
     let mut host = stand_in(Scenario { feed: (200, feed), ..Scenario::default() });
     host.secret = Some(json!({ "r": REFRESH_B, "b": BUSINESS, "l": link() }).to_string());
-    let (reply, requests, _) = refresh_at(&mut host, NOW);
-    within_every_bound(&reply, requests);
-    let whole = occurrences(&reply);
-    assert!(window.len() > 420 && window.contains(&format!("{}-20271121", v(4000))), "{}", window.len());
-    assert!(window.is_subset(&whole), "every occurrence of the window kept on a whole read");
-    assert_eq!(whole.len() - window.len(), 500, "the past's own bound");
-    assert!(whole.contains(&format!("{}-20241123", v(4000))) && !whole.contains(&format!("{}-20240601", v(4000))), "from two years back, nothing older");
-    assert!(host.log.iter().any(|l| l.contains("a series was cut at 500")), "{:?}", host.log);
+    let (mut whole, mut refreshes) = (BTreeSet::new(), 0);
+    while kept(&host).get("h").is_none() {
+        refreshes += 1;
+        assert!(refreshes < 5, "{:?}", host.log);
+        let (reply, requests, _) = refresh_at(&mut host, NOW);
+        within_every_bound(&reply, requests);
+        let dates = dates_of(&reply, 4000);
+        assert!(window.is_subset(&dates), "every date of the window at each refresh");
+        whole.extend(dates);
+    }
+    assert!(!host.log.iter().any(|l| l.contains("was cut")), "{:?}", host.log);
+    let day = |text: &str| sioul_extension::ical::days(text[..4].parse().unwrap(), text[4..6].parse().unwrap(), text[6..8].parse().unwrap());
+    let days: Vec<i64> = whole.iter().map(|date| day(date.as_str())).collect();
+    assert_eq!(whole.first().map(String::as_str), Some("20241122"), "from two years back, nothing older");
+    assert!(days.windows(2).all(|two| two[1] == two[0] + 1), "no day missing");
+}
+
+/// The dates of a salon's series take their part of a refresh: with many,
+/// the past comes in smaller pieces, and still comes to its end; the dates to
+/// come of the series cancelled as a whole stop at the soonest five hundred.
+#[test]
+fn many_series_leave_less_of_a_refresh_to_the_past() {
+    let many: String = (0..4).map(|n| endless(4000 + n, 8 + n, "FREQ=DAILY", false)).chain((0..60).map(|n| endless(4100 + n, 8 + n % 10, "FREQ=DAILY;INTERVAL=7", true))).collect();
+    let feed = recorded("feed.ics").replace("END:VCALENDAR", &format!("{many}END:VCALENDAR"));
+    let mut documents = recorded_documents();
+    documents.extend(past(1000, 3_000, 0));
+    let paris = jiff::tz::db().get("Europe/Paris").unwrap();
+    documents.extend((0..1500u32).map(|i| document(6000 + i, &crate::local_string(NOW - 50 * 86_400 + i64::from(i) * 3000, &paris).unwrap(), 1_790_000_000_000, None, false)));
+    let mut host = stand_in(Scenario { documents, feed: (200, feed), ..Scenario::default() });
+    host.secret = Some(json!({ "r": REFRESH_B, "b": BUSINESS, "l": link() }).to_string());
+    let mut refreshes = 0;
+    while kept(&host).get("h").is_none() {
+        refreshes += 1;
+        assert!(refreshes < 30, "{:?}", host.log);
+        let (reply, requests, _) = refresh_at(&mut host, NOW);
+        within_every_bound(&reply, requests);
+        let events = vevents(&unfolded(&reply["agendas"][0]));
+        let of_series = (0..4).map(|n| dates_of(&reply, 4000 + n).len()).sum::<usize>();
+        let cancelled = (0..60).map(|n| dates_of(&reply, 4100 + n).len()).sum::<usize>();
+        assert!((450..=500).contains(&cancelled), "{cancelled}");
+        let weight = events.len() - of_series - cancelled + (of_series + cancelled) / 3;
+        assert!(weight <= 2_800, "refresh {refreshes}: {weight}");
+    }
+    assert!(refreshes > 3);
 }
 
 /// A salon whose window alone holds more than a refresh may read beside

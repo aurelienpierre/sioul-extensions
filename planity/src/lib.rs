@@ -85,15 +85,19 @@ const AHEAD_DAYS: i64 = 365;
 const HISTORY_DAYS: i64 = 730;
 const HISTORY_AGAIN: i64 = 7 * 86_400;
 /// The past comes in pieces, one a refresh, each ending at the end of a
-/// day: in Sioul's interpreter a document costs about 0.9 million of the 4
-/// billion steps a call may take (measured on 27 November 2026: read 0.29 M,
-/// merged 0.4 M, written 0.32 M). A refresh reads the window first, then a
-/// piece of what is left of `DOCUMENTS` documents, `PIECE` at most, and
-/// none under `PIECE_LEAST` (a window that fills a refresh by itself): about
-/// 2.2 billion steps with the window, whatever the salon.
+/// day: in Sioul's interpreter a document costs about 1.1 million of the 4
+/// billion steps a call may take, and a date of a series a third of that
+/// (`DATES_A_DOCUMENT`; measured on 2 January 2027 through Sioul's engine,
+/// its test `planity_s_file_through_the_engine`). A refresh reads the window
+/// first, then a piece of what is left of `DOCUMENTS` documents, `PIECE` at
+/// most, and none under `PIECE_LEAST` (a window that fills a refresh by
+/// itself): 2.6 billion steps, 3.4 when the window fills it. The series' dates, the window's and the
+/// piece's, go past it as far as `WHOLE`: 3.4 billion at most, as measured.
 const PIECE: usize = 1_500;
 const DOCUMENTS: usize = 2_400;
-const PIECE_LEAST: usize = 300;
+const WHOLE: usize = 2_700;
+const DATES_A_DOCUMENT: usize = 3;
+const PIECE_LEAST: usize = 200;
 /// A whole read made within the hour after a sign-in is made again at the
 /// next refresh: the first refresh comes before the person has chosen a
 /// calendar for the agenda, and Sioul writes nothing until one is chosen.
@@ -307,8 +311,19 @@ fn read(host: &mut dyn Host, mut kept: Kept, french: bool) -> RefreshReply {
         None => None,
     };
 
+    // The feed half, first: its series take their part of what a refresh may hold.
+    let feed = match &link {
+        None => Err(Fault::SignIn("no iCal private link kept on this device: sign in again with it".into())),
+        Some(Err(why)) => Err(Fault::SignIn(format!("the iCal private link kept here does not read ({why}); sign in again with it"))),
+        Some(Ok(link)) => planityapi::read_feed(host, link).and_then(|text| feed::read(&text).ok_or_else(|| Fault::Changed(format!("{} answered HTTP 200 with what is not an iCalendar", planityapi::FEED_STEP)))),
+    };
+    match &feed {
+        Ok(feed) => host.log(&format!("refresh: {} event(s) from the feed, {} that do not read", feed.events.len(), feed.skipped)),
+        Err(fault) => host.log(&format!("refresh: the feed not read: {}", fault.detail())),
+    }
+
     // The Firestore half.
-    let firestore = firestore(host, &mut kept, &zone, past_from.clone(), from_ts, until_ts);
+    let firestore = firestore(host, &mut kept, &zone, feed.as_ref().ok(), past_from.clone(), (from_ts, until_ts), now);
     let depth = match &firestore {
         Ok((appointments, depth)) => {
             host.log(&format!("refresh: {} appointment(s) from Firestore", appointments.len()));
@@ -328,17 +343,6 @@ fn read(host: &mut dyn Host, mut kept: Kept, french: bool) -> RefreshReply {
     }
     .filter(|(first, end)| first < end);
     let firestore = firestore.map(|(appointments, _)| appointments);
-    // The feed half.
-    let feed = match &link {
-        None => Err(Fault::SignIn("no iCal private link kept on this device: sign in again with it".into())),
-        Some(Err(why)) => Err(Fault::SignIn(format!("the iCal private link kept here does not read ({why}); sign in again with it"))),
-        Some(Ok(link)) => planityapi::read_feed(host, link).and_then(|text| feed::read(&text).ok_or_else(|| Fault::Changed(format!("{} answered HTTP 200 with what is not an iCalendar", planityapi::FEED_STEP)))),
-    };
-    match &feed {
-        Ok(feed) => host.log(&format!("refresh: {} event(s) from the feed, {} that do not read", feed.events.len(), feed.skipped)),
-        Err(fault) => host.log(&format!("refresh: the feed not read: {}", fault.detail())),
-    }
-
     let (appointments, feed) = match (firestore, feed) {
         (Err(firestore), Err(feed)) => {
             // Both failed: the problem, as before; a sign-in to renew first.
@@ -496,11 +500,11 @@ fn json_bytes(text: &str) -> usize {
 /// Mints a fresh id token (keeping a rotated refresh token) and reads the
 /// appointment documents: the window's, from `from_ts`, then, when one is
 /// due, a piece of the past from `past_from` (a local wall-clock string) up
-/// to the window, of what the window leaves of [`DOCUMENTS`]; each document
-/// once. How far back it read, beside them: a piece of the past that fails
+/// to the window, of what the window leaves of [`DOCUMENTS`], the dates the
+/// `feed`'s series give counted with them; each document once. How far back it read, beside them: a piece of the past that fails
 /// is only logged (the next refresh asks it again), the window's failing is
 /// the Firestore half's problem.
-fn firestore(host: &mut dyn Host, kept: &mut Kept, zone: &TimeZone, past_from: Option<String>, from_ts: i64, until_ts: i64) -> Result<(Vec<merge::Appointment>, Depth), Fault> {
+fn firestore(host: &mut dyn Host, kept: &mut Kept, zone: &TimeZone, feed: Option<&feed::Feed>, past_from: Option<String>, (from_ts, until_ts): (i64, i64), now: i64) -> Result<(Vec<merge::Appointment>, Depth), Fault> {
     let refresh = kept.r.clone().ok_or_else(|| Fault::SignIn("no Firebase sign-in kept on this device (only the calendar's link): sign in again".into()))?;
     if kept.b.is_empty() {
         return Err(Fault::SignIn("no business kept on this device: sign in again".into()));
@@ -526,29 +530,39 @@ fn firestore(host: &mut dyn Host, kept: &mut Kept, zone: &TimeZone, past_from: O
     }
     unread(host, &read);
     let mut window = read.items;
-    let piece = DOCUMENTS.saturating_sub(window.len()).min(PIECE);
+    let series = feed.map_or(0, |feed| merge::series_dates(feed, (from_ts, until_ts), now));
+    let piece = DOCUMENTS.min(WHOLE.saturating_sub(series / DATES_A_DOCUMENT)).saturating_sub(window.len()).min(PIECE);
     let mut depth = Depth::Window;
     match past_from {
         Some(past_from) if past_from >= from => depth = Depth::Whole,
-        Some(_) if piece < PIECE_LEAST => host.log(&format!("refresh: the window's {} appointment(s) fill this refresh: no piece of the past", window.len())),
-        Some(past_from) => match planityapi::read_vevents(host, &kept.b, &id_token, &past_from, &from, planityapi::PIECE_PAGES, Some(piece), take) {
-            Ok(read) => {
-                unread(host, &read);
-                host.log(&format!("refresh: {} appointment(s) of the past, from {}", read.items.len(), past_from.get(..10).unwrap_or("")));
-                depth = match read.resume.clone() {
-                    _ if read.complete => Depth::Whole,
-                    // Never the same day again: a day that alone fills a piece's pages is left for the next.
-                    Some(resume) if resume > past_from => Depth::Piece(resume),
-                    _ => Depth::Piece(next_day(&past_from)),
-                };
-                // A document at the window's very first minute is in both reads: the window's kept.
-                let ids: BTreeSet<&str> = window.iter().map(|a| a.id.as_str()).collect();
-                let mut past: Vec<merge::Appointment> = read.items.into_iter().filter(|a| !ids.contains(a.id.as_str())).collect();
-                past.append(&mut window);
-                window = past;
+        Some(_) if piece < PIECE_LEAST => host.log(&format!("refresh: the window's {} appointment(s) and {series} date(s) of series fill this refresh: no piece of the past", window.len())),
+        Some(past_from) => {
+            // The series' dates of the past are part of the piece, half of it at most: it ends
+            // sooner when they are many, so that every one of them comes, a piece after another.
+            let first = parse_local(&past_from, zone).unwrap_or(from_ts);
+            let (dates, cut) = feed.map_or((0, None), |feed| merge::past_dates(feed, (first, from_ts), (piece / 2 * DATES_A_DOCUMENT).min(feed::MAX_OCCURRENCES - 1), zone));
+            // A day at least, whatever it holds.
+            let cut = cut.map(|day| day_start(day).max(next_day(&past_from))).filter(|cut| *cut < from);
+            let end = cut.as_deref().unwrap_or(&from);
+            match planityapi::read_vevents(host, &kept.b, &id_token, &past_from, end, planityapi::PIECE_PAGES, Some(piece - dates / DATES_A_DOCUMENT), take) {
+                Ok(read) => {
+                    unread(host, &read);
+                    host.log(&format!("refresh: {} appointment(s) of the past, from {}", read.items.len(), past_from.get(..10).unwrap_or("")));
+                    depth = match read.resume.clone() {
+                        _ if read.complete => cut.map_or(Depth::Whole, Depth::Piece),
+                        // Never the same day again: a day that alone fills a piece's pages is left for the next.
+                        Some(resume) if resume > past_from => Depth::Piece(resume),
+                        _ => Depth::Piece(next_day(&past_from)),
+                    };
+                    // A document at the window's very first minute is in both reads: the window's kept.
+                    let ids: BTreeSet<&str> = window.iter().map(|a| a.id.as_str()).collect();
+                    let mut past: Vec<merge::Appointment> = read.items.into_iter().filter(|a| !ids.contains(a.id.as_str())).collect();
+                    past.append(&mut window);
+                    window = past;
+                }
+                Err(fault) => host.log(&format!("refresh: the past not read this time: {}", fault.detail())),
             }
-            Err(fault) => host.log(&format!("refresh: the past not read this time: {}", fault.detail())),
-        },
+        }
         None => {}
     }
     Ok((window, depth))
@@ -556,7 +570,11 @@ fn firestore(host: &mut dyn Host, kept: &mut Kept, zone: &TimeZone, past_from: O
 
 /// The local day after `"YYYY-MM-DD …"`, as `"YYYY-MM-DD 00:00"`.
 fn next_day(text: &str) -> String {
-    let day = parse_date(text).map(|(y, m, d)| ical::days(y, m, d) + 1).unwrap_or(0);
+    day_start(parse_date(text).map(|(y, m, d)| ical::days(y, m, d) + 1).unwrap_or(0))
+}
+
+/// A day (since 1970) as `"YYYY-MM-DD 00:00"`.
+fn day_start(day: i64) -> String {
     let (y, m, d) = ical::civil(day);
     format!("{y:04}-{m:02}-{d:02} 00:00")
 }

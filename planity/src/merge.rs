@@ -14,7 +14,8 @@
 //! - **The fresher record by `uat`** gives the times and the cancelled state;
 //!   a tie, or a time unknown on either side, goes to the feed.
 //! - **A series cancelled as a whole** hands back its occurrences from the
-//!   refresh on, each cancelled, as a cancelled one-off booking is: Sioul
+//!   refresh on (the soonest five hundred of them all, `CANCELLED_MOST`), each
+//!   cancelled, as a cancelled one-off booking is: Sioul
 //!   keeps them in the calendar, said cancelled and free, rather than taking
 //!   them out. Its occurrences before the refresh are not handed back, so
 //!   that a series cancelled after some of its dates took place never says
@@ -32,15 +33,56 @@
 use crate::feed::{self, Expansion, Feed, FeedEvent};
 use crate::planityapi::{Document, Typed};
 use sioul_extension::ical::{self, Event, PersonRef};
+use jiff::tz::TimeZone;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A whole day of minutes (an all-day block is `d` ≈ 1439).
 const DAY_MINUTES: i64 = 1440;
 /// The most occurrences of the past the series give in one reply, all
-/// series together, the newest kept: each costs Sioul's interpreter as much
-/// as a booking (`PIECE` in `lib.rs`), and a daily series of two years would
-/// give hundreds.
+/// series together, the newest kept (a piece of the past asks for fewer,
+/// [`past_dates`]).
 pub const SERIES_PAST_MOST: usize = 1_000;
+
+/// The most dates to come that the series cancelled as a whole give, all
+/// together, the soonest kept: a salon that drops its series and begins
+/// others piles them up without end.
+const CANCELLED_MOST: usize = 500;
+
+/// The last instant whose dates the series cancelled as a whole give, in a
+/// window that ends at `until`: as far as [`CANCELLED_MOST`] of them go.
+fn cancelled_until(feed: &[FeedEvent], from: i64, until: i64) -> i64 {
+    let mut starts: Vec<i64> = feed.iter().filter(|event| event.cancelled).flat_map(|event| feed::expand(event, from, until).0).map(|o| o.start).collect();
+    starts.sort_unstable();
+    starts.get(CANCELLED_MOST).map_or(until, |past| past - 1)
+}
+
+/// The feed's series: each event with a rule.
+fn series_of(feed: &Feed) -> impl Iterator<Item = &FeedEvent> {
+    feed.events.iter().filter(|event| event.rule.is_some())
+}
+
+/// How many dates the series give in a window (`from..=until`), as [`merge`]
+/// hands them.
+pub fn series_dates(feed: &Feed, (from, until): (i64, i64), now: i64) -> usize {
+    let cancelled = (from.max(now), cancelled_until(&feed.events, from.max(now), until));
+    series_of(feed)
+        .map(|event| {
+            let (from, until) = if event.cancelled { cancelled } else { (from, until) };
+            feed::expand(event, from, until).0.len()
+        })
+        .sum()
+}
+
+/// How many dates the series give in a range of the past (`first..end`),
+/// `most` at most, and the day (since 1970, in `zone`) whose dates would go
+/// past it: the range ends with the day before. None: all of them are within.
+pub fn past_dates(feed: &Feed, (first, end): (i64, i64), most: usize, zone: &TimeZone) -> (usize, Option<i64>) {
+    let mut starts: Vec<i64> = series_of(feed).filter(|event| !event.cancelled).flat_map(|event| feed::expand(event, first, end - 1).0).map(|o| o.start).collect();
+    starts.sort_unstable();
+    let day = |at: i64| feed::to_local(at, zone).map(|local| local.day);
+    let Some(cut) = starts.get(most).and_then(|at| day(*at)) else { return (starts.len().min(most), None) };
+    (starts.iter().take_while(|at| day(**at).is_some_and(|d| d < cut)).count(), Some(cut))
+}
 
 /// A `vevents` document, read.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -342,17 +384,19 @@ pub fn merge(feed: Option<&Feed>, appointments: &[Appointment], window: (i64, i6
     let mut cancelled_series = 0usize;
     // The series' occurrences before the window (the whole past read), bounded together below.
     let mut before_window: Vec<Booking> = Vec::new();
+    let cancelled_end = cancelled_until(events, from.max(now), until);
     for event in &series {
         let fb = FeedBooking { events: vec![event] };
         // The documents of a series are its own, whatever becomes of it.
         let joined = join(event.appointment_ids.iter().map(String::as_str).chain([event.uid.as_str()]), &event.key, &by_id, &by_key, &mut used, appointments);
         // A series cancelled as a whole: its occurrences from now on, each said cancelled, as a
-        // cancelled one-off booking is; none before now, which may have taken place.
+        // cancelled one-off booking is, the soonest of them all; none before now, which may have
+        // taken place.
         if event.cancelled {
             cancelled_series += 1;
         }
         let considered = considered(&joined);
-        let (occurrences, expansion) = feed::expand(event, if event.cancelled { from.max(now) } else { from }, until);
+        let (occurrences, expansion) = if event.cancelled { feed::expand(event, from.max(now), cancelled_end) } else { feed::expand(event, from, until) };
         let mut notes = vec![expansion];
         // The whole past read: the series' occurrences before the window too, each range its own bound.
         let (before, note) = past.filter(|_| !event.cancelled).map(|(first, end)| feed::expand(event, first, end - 1)).unwrap_or((Vec::new(), Expansion::Whole));
