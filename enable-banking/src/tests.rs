@@ -27,6 +27,8 @@ struct Service {
     refusals: Vec<(&'static str, u16, &'static str)>,
     /// The same, for as long as it stands.
     always: Option<(&'static str, u16, &'static str)>,
+    /// What each account's plain read gives instead of its own payment.
+    gives: Option<Vec<Value>>,
     /// The pages of a whole read (`strategy=longest`) and of a plain one.
     longest: usize,
     plain: usize,
@@ -34,7 +36,7 @@ struct Service {
 }
 
 fn service() -> Rc<RefCell<Service>> {
-    Rc::new(RefCell::new(Service { active: true, accounts: 2, refusals: Vec::new(), always: None, longest: 2, plain: 1, bodies: Vec::new() }))
+    Rc::new(RefCell::new(Service { active: true, accounts: 2, refusals: Vec::new(), always: None, gives: None, longest: 2, plain: 1, bodies: Vec::new() }))
 }
 
 fn payment(day: &str, amount: &str, words: &str) -> Value {
@@ -81,7 +83,7 @@ fn standin(service: &Rc<RefCell<Service>>) -> StandIn {
                 let accounts: Vec<Value> = (0..e.accounts)
                     .map(|i| json!({ "uid": format!("{UID}{i}"), "identification_hash": format!("hash-{i}"), "name": "JEAN EXEMPLE", "product": if i == 0 { json!("Compte courant") } else { Value::Null }, "cash_account_type": if i == 0 { "CACC" } else { "CARD" }, "currency": if i == 0 { "EUR" } else { "XXX" }, "account_id": { "iban": "FR7612345000019876543210042" } }))
                     .collect();
-                json!({ "session_id": "5e551000-0000-4000-8000-000000000001", "accounts": accounts, "access": { "valid_until": until } })
+                json!({ "session_id": format!("5e551000-0000-4000-8000-{:012}", e.bodies.len()), "accounts": accounts, "access": { "valid_until": until } })
             }
             ("GET", p) if p.ends_with("/balances") => json!({ "balances": [{ "name": "B", "balance_type": "CLBD", "balance_amount": { "currency": "EUR", "amount": "812.4" }, "reference_date": "2027-01-01" }] }),
             ("GET", p) if p.ends_with("/transactions") => {
@@ -92,7 +94,7 @@ fn standin(service: &Rc<RefCell<Service>>) -> StandIn {
                     // An empty page that still has a next: Enable Banking's own warning.
                     (true, 0) if count > 1 => json!([]),
                     (true, _) => json!([payment("2026-03-02", "9.00", "OLD"), payment("2026-12-30", "23.98", "CB SHOP")]),
-                    (false, _) => json!([payment("2026-12-30", "23.98", "CB SHOP")]),
+                    (false, _) => e.gives.clone().map_or_else(|| json!([payment("2026-12-30", "23.98", "CB SHOP")]), Value::Array),
                 };
                 json!({ "transactions": transactions, "continuation_key": if page + 1 < count { json!((page + 1).to_string()) } else { Value::Null } })
             }
@@ -202,7 +204,7 @@ fn a_sign_in_that_lacks_something_says_what() {
     e.borrow_mut().active = true;
     e.borrow_mut().refusals = vec![("/application", 401, "")];
     let reply = s.sign_in_with::<EnableBanking>("en", None, &[("username", APP), ("token", &key())]);
-    assert!(reply["problem"]["kind"] == "sign-in" && reply["problem"]["detail"].as_str().unwrap().contains("refused the application or its key"), "{reply}");
+    assert!(reply["problem"]["kind"] == "sign-in" && reply["problem"]["detail"].as_str().unwrap().contains("refused the application's id or its key"), "{reply}");
 }
 
 #[test]
@@ -294,6 +296,92 @@ fn reads_spent_wait_six_hours() {
     assert!(s.refresh::<EnableBanking>("en")["money"].is_array());
 }
 
+/// A bank in trouble is asked as seldom as one that answers, and what went
+/// wrong is said until a read says otherwise; offline, nothing was asked of it.
+#[test]
+fn a_bank_in_trouble_is_asked_every_six_hours_and_said_meanwhile() {
+    let e = service();
+    let mut s = signed_in(&e);
+    s.now += 2 * 3600;
+    e.borrow_mut().always = Some(("/transactions", 400, "ASPSP_ERROR"));
+    let (day, mut asked) = (s.now, 0);
+    for i in 0..8 {
+        s.now = day + i * 3 * 3600;
+        s.asked.clear();
+        let reply = s.refresh::<EnableBanking>("en");
+        asked += usize::from(!s.asked.is_empty());
+        assert!(reply["problem"]["kind"] == "unreachable" && reply["problem"]["detail"].as_str().unwrap().contains("ASPSP_ERROR"), "{i}: {reply}");
+    }
+    assert_eq!(asked, 4);
+    e.borrow_mut().always = None;
+    s.now += 3 * 3600;
+    assert!(s.refresh::<EnableBanking>("en")["problem"].is_null());
+    s.now += 3 * 3600;
+    assert!(s.refresh::<EnableBanking>("en")["problem"].is_null());
+}
+
+/// One account the service refuses never ends the sign-in while another is read.
+#[test]
+fn one_account_refused_leaves_the_others() {
+    let e = service();
+    let mut s = signed_in(&e);
+    s.now += 2 * 3600;
+    e.borrow_mut().refusals = vec![("/transactions", 403, "")];
+    let reply = s.refresh::<EnableBanking>("en");
+    assert!(reply["problem"]["kind"] == "refused" && reply["money"].as_array().unwrap().len() == 1, "{reply}");
+    // The permission ends between two accounts: what was read stands, and the next call says it alone.
+    e.borrow_mut().always = Some(("0000001/transactions", 401, "EXPIRED_SESSION"));
+    let reply = by_person(&mut s);
+    assert!(reply["problem"]["kind"] == "sign-in" && reply["money"].as_array().unwrap().len() == 1, "{reply}");
+    e.borrow_mut().always = Some(("/accounts/", 401, "EXPIRED_SESSION"));
+    s.now += 60;
+    let reply = s.refresh::<EnableBanking>("en");
+    assert!(reply["problem"]["kind"] == "sign-in" && reply.get("money").is_none(), "{reply}");
+}
+
+/// Through the memo, from one refresh to the next: a payment booked again two days later.
+#[test]
+fn a_payment_that_moved_is_the_same_at_the_next_refresh() {
+    let e = service();
+    let mut s = signed_in(&e);
+    s.now += 2 * 3600;
+    let id = |reply: &Value| reply["money"][0]["lines"][0]["id"].as_str().unwrap().to_string();
+    let first = id(&by_person(&mut s));
+    e.borrow_mut().gives = Some(vec![payment("2027-01-01", "23.98", "CB SHOP")]);
+    let reply = by_person(&mut s);
+    assert_eq!((id(&reply), reply["money"][0]["lines"][0]["day"].as_str()), (first, Some("2027-01-01")));
+    // One that does not read is said on the card, the others handed.
+    e.borrow_mut().gives = Some(vec![payment("2027-01-01", "23.98", "CB SHOP"), payment("2027-01-01", "abc", "CB SHOP")]);
+    let reply = by_person(&mut s);
+    assert!(reply["problem"]["kind"] == "changed" && reply["money"].as_array().unwrap().len() == 2, "{reply}");
+}
+
+/// The same transaction on two pages is one; twice on one page, it is two.
+#[test]
+fn a_transaction_on_two_pages_counts_once() {
+    let e = service();
+    let mut s = signed_in(&e);
+    s.now += 2 * 3600;
+    e.borrow_mut().plain = 2;
+    assert_eq!(by_person(&mut s)["money"][0]["lines"].as_array().unwrap().len(), 1);
+    e.borrow_mut().plain = 1;
+    e.borrow_mut().gives = Some(vec![payment("2026-12-30", "23.98", "CB SHOP"); 2]);
+    assert_eq!(by_person(&mut s)["money"][0]["lines"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn many_accounts_share_the_requests() {
+    for (accounts, pages) in [(8, 6), (16, 3)] {
+        let e = service();
+        e.borrow_mut().accounts = accounts;
+        let mut s = signed_in(&e);
+        s.now += 2 * 3600;
+        e.borrow_mut().plain = pages;
+        let reply = s.refresh::<EnableBanking>("en");
+        assert!(reply["problem"].is_null() && reply["money"].as_array().unwrap().len() == accounts && s.asked.len() <= 90, "{accounts}: {}", reply["problem"]);
+    }
+}
+
 #[test]
 fn a_permission_that_ended_asks_to_sign_in_and_hands_nothing_else() {
     let e = service();
@@ -348,12 +436,18 @@ fn a_renewal_asks_for_nothing_again() {
     let mut s = signed_in(&e);
     let before: Kept = serde_json::from_str(s.secret.as_deref().unwrap()).unwrap();
     let task = s.refresh::<EnableBanking>("fr")["tasks"][0].clone();
+    assert!(task["whole"] != json!(true) && task["items"].as_array().unwrap().len() == 1, "another device's renewal is never let go: {task}");
     assert_eq!((task["id"].as_str(), task["items"][0]["due"].as_str(), task["items"][0]["title"].as_str()), (Some("permission"), Some("2027-06-24"), Some("Renouveler l’autorisation de lecture : La Banque Postale")));
     s.now = NOW + 175 * DAY;
     let reply = s.sign_in_with::<EnableBanking>("fr", None, &[("username", ""), ("token", "")]);
     assert_eq!(reply, json!({ "signed_in": true }));
     let after: Kept = serde_json::from_str(s.secret.as_deref().unwrap()).unwrap();
     assert!(after.until == s.now + 180 * DAY - 60 && after.accounts.iter().map(|a| &a.i).eq(before.accounts.iter().map(|a| &a.i)));
+    // The renewal asked for is done, the next one open.
+    s.now += 60;
+    let items = s.refresh::<EnableBanking>("fr")["tasks"][0]["items"].clone();
+    assert_eq!(after.done, task["items"][0]["id"].as_str().unwrap());
+    assert!(items[0]["state"] == "open" && items[0]["id"] != items[1]["id"] && items[1]["id"] == task["items"][0]["id"] && items[1]["state"] == "done", "{items}");
     // A renewal given up leaves what stood.
     s.page = None;
     s.sign_in = Some(SignIn::Cancelled);
@@ -369,6 +463,7 @@ fn nothing_private_reaches_the_log() {
     let reply = s.refresh::<EnableBanking>("en");
     assert!(reply["money"][0].get("balance").is_none() && reply["money"][0]["lines"].is_array(), "no balance, the lines all the same");
     assert!(!s.log.is_empty());
+    assert!(!s.memo.as_deref().unwrap_or("").contains("SHOP") && !s.memo.as_deref().unwrap_or("").contains("Shop"));
     for value in [APP, "QUJD", "c0de", "JEAN", "Shop", "23.98", "0042", "5e551000", UID, "Bearer ey"] {
         assert!(!s.log_shows(value), "{value}: {:?}", s.log);
     }

@@ -31,7 +31,11 @@
 //!    nothing of them. Sioul leaves out what it knows ([`lines`]).
 //! 2. A read cut short hands nothing: a day read in part would give its lines
 //!    the ids of others.
-//! 3. The renewal, one task due a week before the permission ends.
+//! 3. The renewal, one task due a week before the permission ends, each
+//!    device's own: another device's permission ends another day.
+//!
+//! What a memo keeps, on this device: when the bank was last asked, what went
+//! wrong then (said again until the next read), and the lines seen ([`lines::Seen`]).
 //!
 //! Nothing here can move money: the only permission asked is to read
 //! balances and transactions.
@@ -43,6 +47,7 @@ use api::{Api, Stop};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sioul_extension::{Area, Call, Choice, Days, Extension, Host, MOST_MONEY_SETS, MoneySet, Problem, ProblemKind, Refreshed, SignIn, SignInReply, Task, TaskSet, TaskState, Why, ical, url};
+use std::collections::BTreeMap;
 
 /// The extension.
 pub struct EnableBanking;
@@ -70,6 +75,8 @@ const BACK_DAYS: i64 = 89;
 const RENEW_BEFORE: i64 = 7 * DAY;
 /// The most the keyring keeps for an extension (docs/extensions.md).
 const KEPT_BYTES: usize = 2400;
+/// The most the lines seen weigh in the memo, whose bound is 65,536 bytes.
+const SEEN_BYTES: usize = 56_000;
 /// The longest an account's name is kept.
 const NAME: usize = 40;
 
@@ -90,6 +97,9 @@ struct Kept {
     until: i64,
     #[serde(default)]
     accounts: Vec<Account>,
+    /// The renewal's task of the permission before this one, now done.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    done: String,
 }
 
 /// An account the session reads.
@@ -105,14 +115,43 @@ struct Account {
     c: String,
 }
 
-/// What the extension keeps between its runs on one device: when it last
-/// read, and until when its own rhythm asks nothing.
+/// What the extension keeps between its runs on one device: when the bank was
+/// last asked, until when its own rhythm asks nothing, what went wrong then,
+/// and the lines seen of each account.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Memo {
     #[serde(default)]
     l: i64,
     #[serde(default)]
     w: i64,
+    /// A word and a detail ([`Memo::problem`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    p: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    seen: BTreeMap<String, lines::Seen>,
+}
+
+impl Memo {
+    fn problem(&self) -> Option<Problem> {
+        let (word, detail) = self.p.as_ref()?;
+        let kind = match word.as_str() {
+            "refused" => ProblemKind::Refused,
+            "changed" => ProblemKind::Changed,
+            _ => ProblemKind::Unreachable,
+        };
+        Some(Problem::new(kind, detail.clone()))
+    }
+
+    fn says(&mut self, problem: Option<&Problem>) {
+        self.p = problem.map(|p| {
+            let word = match p.kind {
+                ProblemKind::Refused => "refused",
+                ProblemKind::Changed => "changed",
+                _ => "unreachable",
+            };
+            (word.to_string(), p.detail.clone())
+        });
+    }
 }
 
 impl Extension for EnableBanking {
@@ -130,11 +169,13 @@ impl Extension for EnableBanking {
         if now >= kept.until {
             return Refreshed::problem(ProblemKind::SignIn, format!("the bank's permission ended on {}", day_text(kept.until)));
         }
-        let memo: Memo = call.memo.as_deref().and_then(|m| serde_json::from_str(m).ok()).unwrap_or_default();
-        let mut out = Refreshed { tasks: vec![renewal(&kept, call.french())], ..Refreshed::default() };
+        let mut memo: Memo = call.memo.as_deref().and_then(|m| serde_json::from_str(m).ok()).unwrap_or_default();
+        let mut out = Refreshed { tasks: vec![renewals(&kept, call.french())], ..Refreshed::default() };
         // A clock set back never stops the reads for good.
         let due = !(now - RHYTHM..=now).contains(&memo.l) && !(now..=now + WAIT).contains(&memo.w);
         if !due && !call.by_person() {
+            // Nothing asked, nothing solved: what went wrong is said again.
+            out.reply.problem = memo.problem();
             return out;
         }
         let mut api = match Api::new(host, &kept.a, call.by_person()) {
@@ -142,17 +183,17 @@ impl Extension for EnableBanking {
             Ok(None) => return Refreshed::problem(ProblemKind::SignIn, "the application's key is not kept on this device"),
             Err(why) => return Refreshed::problem(ProblemKind::Refused, format!("Sioul could not sign with the application's key ({why})")),
         };
-        let (sets, stop) = read(&mut api, &kept, now);
-        if !sets.is_empty() {
-            out.memo = Some(memo_text(now, 0));
-        }
+        memo.seen.retain(|id, _| kept.accounts.iter().any(|a| a.i == *id));
+        let (sets, stop) = read(&mut api, &kept, now, &mut memo.seen);
+        let heard = api.heard;
         out.money = sets;
-        if let Some((which, stop)) = stop {
-            if stop == Stop::Busy {
-                out.memo = Some(memo_text(now, now + WAIT));
-            }
-            let kind = match &stop {
-                Stop::Ended(_) | Stop::Application(_) => ProblemKind::SignIn,
+        let mut ended = false;
+        if let Some((which, stop)) = &stop {
+            let kind = match stop {
+                Stop::Ended(_) => ProblemKind::SignIn,
+                // The application stands when another account was read: this one alone is refused.
+                Stop::Application(_) if out.money.is_empty() => ProblemKind::SignIn,
+                Stop::Application(_) => ProblemKind::Refused,
                 Stop::Busy | Stop::Days | Stop::Down(_) => ProblemKind::Unreachable,
                 Stop::Changed(_) => ProblemKind::Changed,
             };
@@ -160,14 +201,20 @@ impl Extension for EnableBanking {
                 // Nothing beside it: Sioul then stops calling until the person signs in again.
                 return Refreshed::problem(kind, stop.words());
             }
+            ended = kind == ProblemKind::SignIn;
             out.reply.problem = Some(Problem::new(kind, format!("account {which} of {}: {}", kept.accounts.len(), stop.words())));
+        }
+        // A bank that answered was asked, whatever it said; offline, the next call asks again. A
+        // permission that ended between two accounts is asked again at once, to be said alone.
+        if heard {
+            memo.l = if ended { 0 } else { now };
+            memo.w = if matches!(stop, Some((_, Stop::Busy))) { now + WAIT } else { 0 };
+            memo.says(out.reply.problem.as_ref().filter(|_| !ended));
+            lines::within(&mut memo.seen, SEEN_BYTES);
+            out.memo = serde_json::to_string(&memo).ok();
         }
         out
     }
-}
-
-fn memo_text(l: i64, w: i64) -> String {
-    serde_json::to_string(&Memo { l, w }).unwrap_or_default()
 }
 
 /// The secret kept, its session hidden from the log.
@@ -220,14 +267,22 @@ fn signed_in(host: &mut dyn Host, call: &Call) -> Result<SignInReply, Problem> {
         Some(key) => {
             let pem = pem(&key).ok_or_else(|| Problem::new(ProblemKind::SignIn, "the private key is not one: paste the whole file, its BEGIN and END lines included"))?;
             host.hide(&[pem.as_str()]);
+            // Sioul keeps one key, and signs with the one kept: this one replaces it before it can be tried.
             host.keep_key(&pem).map_err(|why| Problem::new(ProblemKind::SignIn, format!("Sioul does not take this private key ({})", why.0)))?;
         }
         None if !same => return Err(Problem::new(ProblemKind::SignIn, "another application needs its own private key: paste it too")),
         None => {}
     }
-    let kept = if same { before.unwrap_or_default() } else { Kept { a: app, ..Kept::default() } };
+    let kept = match before {
+        Some(before) if same => before,
+        // The other application's permission went with its key.
+        before => Kept { a: app, done: before.map(|k| renewal_id(&k)).unwrap_or_default(), ..Kept::default() },
+    };
     let mut api = api_of(host, &kept.a, false)?;
-    let application = api.get("/application", &[]).map_err(problem_of)?;
+    let application = api.get("/application", &[]).map_err(|stop| match stop {
+        Stop::Application(why) => Problem::new(ProblemKind::SignIn, format!("Enable Banking refused the application's id or its key ({why}): paste both again, from the same file; the key pasted last is the one kept")),
+        other => problem_of(other),
+    })?;
     if application["active"] == Value::Bool(false) {
         return Err(Problem::new(ProblemKind::SignIn, "the application is not active yet: on enablebanking.com, press Activate by linking accounts, then sign in here again"));
     }
@@ -358,7 +413,8 @@ fn consent(host: &mut dyn Host, kept: Kept, bank: &str, call: &Call) -> Result<S
     // The bank may give less than what was asked.
     let until = session["access"]["valid_until"].as_str().and_then(instant).map_or(until, |given| given.min(until));
     let from = host.now();
-    keep(host, &Kept { a: kept.a, bank: bank.to_string(), s: id, from, until, accounts })?;
+    let done = renewal_id(&kept);
+    keep(host, &Kept { a: kept.a, bank: bank.to_string(), s: id, from, until, accounts, done })?;
     Ok(SignInReply::SignedIn)
 }
 
@@ -435,37 +491,55 @@ fn short(text: &str, most: usize) -> String {
 
 /// Every account read, and the first thing that went wrong, with which
 /// account it was (from 1). One account's trouble never holds back the others',
-/// but the permission's end, the key's refusal and the day's reads spent stop all.
-fn read(api: &mut Api, kept: &Kept, now: i64) -> (Vec<MoneySet>, Option<(usize, Stop)>) {
+/// but the permission's end and the day's reads spent stop all.
+fn read(api: &mut Api, kept: &Kept, now: i64, seen: &mut BTreeMap<String, lines::Seen>) -> (Vec<MoneySet>, Option<(usize, Stop)>) {
     let today = day_text(now);
     let (mut sets, mut wrong) = (Vec::new(), None);
     for (at, account) in kept.accounts.iter().enumerate() {
         let share = api.left() / (kept.accounts.len() - at);
-        match account_read(api, kept, account, now, &today, share) {
-            Ok(set) => sets.push(set),
+        match account_read(api, kept, account, now, &today, share, seen.entry(account.i.clone()).or_default()) {
+            Ok((set, unread)) => {
+                sets.push(set);
+                if unread > 0 {
+                    wrong.get_or_insert((at + 1, Stop::Changed(format!("accounts/transactions: {unread} of them did not read, left out"))));
+                }
+            }
             Err(stop) => {
-                let all = matches!(stop, Stop::Ended(_) | Stop::Application(_) | Stop::Busy);
-                wrong.get_or_insert((at + 1, stop));
+                let all = matches!(stop, Stop::Ended(_) | Stop::Busy);
+                // What stops all is what is said, before another account's own trouble.
                 if all {
+                    wrong = Some((at + 1, stop));
                     break;
                 }
+                wrong.get_or_insert((at + 1, stop));
             }
         }
     }
     (sets, wrong)
 }
 
-/// One account: its transactions, then its balance, whose absence never costs the lines.
-fn account_read(api: &mut Api, kept: &Kept, account: &Account, now: i64, today: &str, share: usize) -> Result<MoneySet, Stop> {
+/// One account: its transactions, and how many did not read; then its
+/// balance, whose absence never costs the lines. `share` is the requests it may make.
+fn account_read(api: &mut Api, kept: &Kept, account: &Account, now: i64, today: &str, share: usize, seen: &mut lines::Seen) -> Result<(MoneySet, usize), Stop> {
     let back = day_text(now - BACK_DAYS * DAY);
     let fresh = (0..WHOLE_FOR).contains(&(now - kept.from));
     let path = format!("/accounts/{}/transactions", account.u);
-    // All the bank has, within the first hour; half of the requests are left for the plain read, should it not end.
+    // What the others may still ask, and this one's balance.
+    let others = api.left().saturating_sub(share) + 1;
+    // All the bank has, within the first hour; a third of the requests is left for the plain read, should it not end.
     let whole = if fresh {
-        match pages(api, &path, &[("strategy", "longest")], share / 2) {
+        match pages(api, &path, &[("strategy", "longest")], (share - share / 3).saturating_sub(1)) {
             Err(stop @ (Stop::Ended(_) | Stop::Application(_) | Stop::Busy)) => return Err(stop),
+            Ok(Some(all)) => Some(all),
             // A bank in trouble with so long a read may still give the last days.
-            other => other.unwrap_or_default(),
+            Ok(None) => {
+                api.host.log("more pages than one refresh may read: the last days alone");
+                None
+            }
+            Err(stop) => {
+                api.host.log(&format!("the whole history: {}: the last days alone", stop.words()));
+                None
+            }
         }
     } else {
         None
@@ -473,15 +547,19 @@ fn account_read(api: &mut Api, kept: &Kept, account: &Account, now: i64, today: 
     let (all, from) = match whole {
         Some(all) => (all, None),
         None => {
-            let plain = match pages(api, &path, &[("date_from", &back)], share / 2) {
+            let most = api.left().saturating_sub(others);
+            let plain = match pages(api, &path, &[("date_from", &back)], most) {
                 // An account younger than that: whatever it has since then.
-                Err(Stop::Days) => pages(api, &path, &[("date_from", &back), ("strategy", "longest")], share / 2),
+                Err(Stop::Days) => {
+                    let most = api.left().saturating_sub(others);
+                    pages(api, &path, &[("date_from", &back), ("strategy", "longest")], most)
+                }
                 other => other,
             };
-            (plain?.ok_or_else(|| Stop::Down("accounts/transactions: more pages than one refresh may read".into()))?, Some(back))
+            (plain?.ok_or_else(|| Stop::Down("accounts/transactions: more pages than one refresh may read".into()))?, Some(back.clone()))
         }
     };
-    let (lines, unread) = lines::lines_of(&all, &account.i, today);
+    let lines::Read { lines, unread, currency } = lines::lines_of(&all, &account.i, &account.c, today, from.as_deref(), &back, seen);
     if unread > 0 {
         api.host.log(&format!("{unread} of {} transactions did not read: left out", all.len()));
         if lines.is_empty() {
@@ -497,11 +575,12 @@ fn account_read(api: &mut Api, kept: &Kept, account: &Account, now: i64, today: 
     };
     let from = from.or_else(|| lines.iter().map(|l| l.day.clone()).min()).unwrap_or_else(|| today.to_string());
     let period = (from.as_str() <= today).then(|| Days { from, until: today.to_string() });
-    Ok(MoneySet { id: account.i.clone(), name: account.n.clone(), currency: account.c.clone(), period, balance, until: day_text(kept.until), lines })
+    Ok((MoneySet { id: account.i.clone(), name: account.n.clone(), currency, period, balance, until: day_text(kept.until), lines }, unread))
 }
 
 /// Every page of a read, `most` at most: none when it has more, since a read
-/// cut short is not to be used. A page may be empty and still have a next.
+/// cut short is not to be used. A page may be empty and still have a next. A
+/// transaction with a reference that an earlier page gave whole already is that one again.
 fn pages(api: &mut Api, path: &str, query: &[(&str, &str)], most: usize) -> Result<Option<Vec<Value>>, Stop> {
     let mut all = Vec::new();
     let mut next: Option<String> = None;
@@ -512,7 +591,10 @@ fn pages(api: &mut Api, path: &str, query: &[(&str, &str)], most: usize) -> Resu
         }
         let mut answer = api.get(path, &query)?;
         match answer["transactions"].take() {
-            Value::Array(page) => all.extend(page),
+            Value::Array(mut page) => {
+                page.retain(|one| !["entry_reference", "transaction_id"].iter().any(|n| one[*n].as_str().is_some_and(|r| !r.is_empty())) || !all.contains(one));
+                all.extend(page);
+            }
             _ => return Err(Stop::Changed("accounts/transactions: an answer without transactions".into())),
         }
         match answer["continuation_key"].as_str().filter(|k| !k.is_empty()) {
@@ -528,21 +610,32 @@ fn day_text(at: i64) -> String {
     ical::rfc3339(at)[..10].to_string()
 }
 
-/// The permission's renewal, one task, due a week before it ends.
-fn renewal(kept: &Kept, french: bool) -> TaskSet {
-    let due = day_text(kept.until - RENEW_BEFORE);
+/// The id of a permission's renewal: its session's, hashed, so that each
+/// device's is its own, whatever day both end. None without a permission.
+fn renewal_id(kept: &Kept) -> String {
+    if kept.s.is_empty() { kept.done.clone() } else { format!("renew-{}", account_id(&kept.s)) }
+}
+
+/// The permission's renewal, one task, due a week before it ends; and the one
+/// of the permission before it, done. Never said whole: another device's are not here.
+fn renewals(kept: &Kept, french: bool) -> TaskSet {
+    let (due, end) = (day_text(kept.until - RENEW_BEFORE), day_text(kept.until));
     let (name, title, text) = if french {
-        ("Autorisation de la banque", format!("Renouveler l’autorisation de lecture : {}", kept.bank), format!("L’autorisation donnée à la banque finit le {}. Dans Réglages ▸ Extensions, appuyez sur Se connecter…, laissez les deux champs vides, puis confirmez sur la page de la banque.", day_text(kept.until)))
+        ("Autorisation de la banque", format!("Renouveler l’autorisation de lecture : {}", kept.bank), format!("L’autorisation donnée à la banque finit le {end}. Dans Réglages ▸ Extensions, appuyez sur Se connecter…, laissez les deux champs vides, puis confirmez sur la page de la banque."))
     } else {
-        ("Bank permission", format!("Renew the permission to read: {}", kept.bank), format!("The permission given at the bank ends on {}. In Settings ▸ Extensions, press Sign in…, leave both fields empty, then confirm on the bank's page.", day_text(kept.until)))
+        ("Bank permission", format!("Renew the permission to read: {}", kept.bank), format!("The permission given at the bank ends on {end}. In Settings ▸ Extensions, press Sign in…, leave both fields empty, then confirm on the bank's page."))
     };
-    let mut task = Task::new(format!("renew-{}", day_text(kept.until)), title, TaskState::Open);
+    let mut task = Task::new(renewal_id(kept), title, TaskState::Open);
     task.text = text;
     task.start = Some(due.clone());
     task.due = Some(due);
     task.why = Some(Why::Other);
     task.area = Some(Area::Admin);
-    TaskSet { id: "permission".to_string(), name: name.to_string(), whole: true, items: vec![task] }
+    let mut items = vec![task];
+    if !kept.done.is_empty() && kept.done != items[0].id {
+        items.push(Task { id: kept.done.clone(), state: TaskState::Done, closed: Some(ical::rfc3339(kept.from)), start: None, due: Some(day_text(kept.from)), ..items[0].clone() });
+    }
+    TaskSet { id: "permission".to_string(), name: name.to_string(), whole: false, items }
 }
 
 #[cfg(test)]

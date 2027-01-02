@@ -55,6 +55,8 @@ pub struct Api<'a> {
     pub host: &'a mut dyn Host,
     token: String,
     asks: usize,
+    /// Whether the service was heard at all: a read spent, offline none was.
+    pub heard: bool,
     began: i64,
     /// The person is there (they asked for this refresh): said to the bank with the
     /// request, as Enable Banking asks, so that it is not counted among the
@@ -73,7 +75,7 @@ impl<'a> Api<'a> {
         let Some(signature) = host.sign(&text).map_err(|why| why.0)? else { return Ok(None) };
         let token = format!("{text}.{signature}");
         host.hide(&[token.as_str()]);
-        Ok(Some(Self { host, token, asks: 0, began: now, present }))
+        Ok(Some(Self { host, token, asks: 0, heard: false, began: now, present }))
     }
 
     /// The requests this call may still make.
@@ -103,6 +105,7 @@ impl<'a> Api<'a> {
                 request = request.header("Psu-User-Agent", "Sioul");
             }
             let answer = self.host.web(&request).map_err(|why| Stop::Down(format!("{step}: not sent or no answer ({})", why.0)))?;
+            self.heard = true;
             if (200..300).contains(&answer.status) {
                 return answer.json().ok_or_else(|| Stop::Changed(format!("{step}: an answer that is not JSON")));
             }
