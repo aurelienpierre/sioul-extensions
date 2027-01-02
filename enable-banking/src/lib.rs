@@ -173,8 +173,9 @@ impl Extension for EnableBanking {
         }
         let mut memo: Memo = call.memo.as_deref().and_then(|m| serde_json::from_str(m).ok()).unwrap_or_default();
         let mut out = Refreshed { tasks: vec![renewals(&kept, call.french())], ..Refreshed::default() };
-        // A clock set back never stops the reads for good.
-        let due = !(now - RHYTHM..=now).contains(&memo.l) && !(now..=now + WAIT).contains(&memo.w);
+        // A clock set back never stops the reads for good; a new permission is read at once,
+        // whatever was said of the one before.
+        let due = memo.l < kept.from || (!(now - RHYTHM..=now).contains(&memo.l) && !(now..=now + WAIT).contains(&memo.w));
         if !due && !call.by_person() {
             // Nothing asked, nothing solved: what went wrong is said again.
             out.reply.problem = memo.problem();

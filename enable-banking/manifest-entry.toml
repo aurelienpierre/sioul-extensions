@@ -18,7 +18,7 @@ sign_in = "https://sioul.aurelienpierre.com/bank-return"
 make_token = "https://enablebanking.com/cp/applications"
 methods = ["GET", "POST"]
 file = "https://github.com/aurelienpierre/sioul-extensions/releases/download/enable-banking-0.1.0/enable-banking-0.1.0.wasm"
-sha256 = "093d32c2a6a282b51bbea4d9145ce785d9b82b09ddd1754ca29bd5cf3a2c0985"
+sha256 = "cb7127ae71bc8d778f71816ce37726d27911cd58b03a4df617a2bdca5d4d35cd"
 
 [extension.fields.username]
 label = { en = "Application ID", fr = "Identifiant de l’application" }
