@@ -75,26 +75,38 @@ impl Seen {
     fn of(f: String, lines: &[Line]) -> Self {
         Self { f, t: lines.iter().map(Line::written).collect::<Vec<_>>().join(";") }
     }
-
-    /// The oldest day it may let go of: a line that moved is never let go,
-    /// since nothing else would say that it is not another.
-    fn oldest(&self) -> Option<String> {
-        self.lines().into_iter().filter(|l| l.first == l.day).map(|l| l.day).min()
-    }
-
-    fn without(&self, day: &str) -> Self {
-        let lines: Vec<Line> = self.lines().into_iter().filter(|l| l.first != l.day || l.day != day).collect();
-        let after = number(day).map(|n| ical::rfc3339((n + 1) * 86_400)[..10].to_string()).unwrap_or_default();
-        Self::of(self.f.clone().max(after), &lines)
-    }
 }
 
-/// What was seen of every account, brought under `most` bytes: the oldest days go first.
+/// What was seen of every account, brought under `most` bytes: whole days go,
+/// the oldest first. A line that moved goes last, since nothing else would
+/// say that it is not another.
 pub fn within(seen: &mut BTreeMap<String, Seen>, most: usize) {
-    while seen.values().map(|s| s.t.len() + 64).sum::<usize>() > most {
-        let Some(day) = seen.values().filter_map(Seen::oldest).min() else { break };
-        for one in seen.values_mut().filter(|s| s.oldest().as_deref() == Some(day.as_str())) {
-            *one = one.without(&day);
+    let weight = |seen: &BTreeMap<String, Seen>| seen.values().map(|s| s.t.len() + 64).sum::<usize>();
+    let mut over = weight(seen).saturating_sub(most);
+    if over == 0 {
+        return;
+    }
+    let mut all: BTreeMap<String, Vec<Line>> = seen.iter().map(|(id, one)| (id.clone(), one.lines())).collect();
+    for moved in [false, true] {
+        let mut days: BTreeMap<String, usize> = BTreeMap::new();
+        for line in all.values().flatten().filter(|l| (l.first != l.day) == moved) {
+            *days.entry(line.day.clone()).or_default() += line.written().len() + 1;
+        }
+        let mut last = None;
+        for (day, weighs) in days {
+            if over == 0 {
+                break;
+            }
+            over = over.saturating_sub(weighs);
+            last = Some(day);
+        }
+        let Some(last) = last else { continue };
+        let after = number(&last).map(|n| ical::rfc3339((n + 1) * 86_400)[..10].to_string()).unwrap_or_default();
+        for (id, lines) in &mut all {
+            lines.retain(|l| (l.first != l.day) != moved || l.day > last);
+            if let Some(one) = seen.get_mut(id) {
+                *one = Seen::of(one.f.clone().max(after.clone()), lines);
+            }
         }
     }
 }
@@ -407,6 +419,11 @@ mod tests {
         let text = serde_json::to_string(&seen).unwrap();
         assert!(text.len() < 50_500 && seen["a1"].lines().len() > 500, "{}", text.len());
         assert!(seen["a1"].lines().iter().all(|l| l.day >= seen["a1"].f) && seen["a1"].f.as_str() > "2026-10-01");
+        // Moved lines alone: they go too, rather than a reply Sioul would refuse whole.
+        let moved: Vec<Line> = (0..3000).map(|i| Line { day: format!("2026-{:02}-{:02}", 10 + i % 2, 1 + i % 28), amount: format!("-{i}.01"), words: hash(""), first: "2026-09-30".into(), rank: 1 }).collect();
+        let mut only = BTreeMap::from([("a1".to_string(), Seen::of(String::new(), &moved))]);
+        within(&mut only, 50_000);
+        assert!(only["a1"].t.len() <= 50_000 && only["a1"].lines().len() > 500);
         let before: BTreeSet<String> = ids(&all, &mut Seen::default()).into_iter().collect();
         assert_eq!(ids(&all, seen.get_mut("a1").unwrap()).into_iter().collect::<BTreeSet<_>>(), before);
     }

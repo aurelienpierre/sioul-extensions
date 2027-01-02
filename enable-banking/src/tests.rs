@@ -138,6 +138,15 @@ fn signed_in(service: &Rc<RefCell<Service>>) -> StandIn {
     s
 }
 
+/// The call that follows a read, a minute later: it asks nothing, and hands the renewal.
+fn a_minute_later(s: &mut StandIn) -> Value {
+    s.now += 60;
+    let asked = s.asked.len();
+    let reply = s.refresh::<EnableBanking>("fr");
+    assert!(s.asked.len() == asked && reply.get("more").is_none() && reply.get("memo").is_none(), "{reply}");
+    reply
+}
+
 fn by_person(s: &mut StandIn) -> Value {
     s.because = Some("person".into());
     let reply = s.refresh::<EnableBanking>("en");
@@ -435,7 +444,9 @@ fn a_renewal_asks_for_nothing_again() {
     let e = service();
     let mut s = signed_in(&e);
     let before: Kept = serde_json::from_str(s.secret.as_deref().unwrap()).unwrap();
-    let task = s.refresh::<EnableBanking>("fr")["tasks"][0].clone();
+    let read = s.refresh::<EnableBanking>("fr");
+    assert!(read["more"] == true && read.get("tasks").is_none_or(|t| t.as_array().unwrap().is_empty()), "a reply with a memo has no task: {read}");
+    let task = a_minute_later(&mut s)["tasks"][0].clone();
     assert!(task["whole"] != json!(true) && task["items"].as_array().unwrap().len() == 1, "another device's renewal is never let go: {task}");
     assert_eq!((task["id"].as_str(), task["items"][0]["due"].as_str(), task["items"][0]["title"].as_str()), (Some("permission"), Some("2027-06-24"), Some("Renouveler l’autorisation de lecture : La Banque Postale")));
     s.now = NOW + 175 * DAY;
@@ -444,8 +455,8 @@ fn a_renewal_asks_for_nothing_again() {
     let after: Kept = serde_json::from_str(s.secret.as_deref().unwrap()).unwrap();
     assert!(after.until == s.now + 180 * DAY - 60 && after.accounts.iter().map(|a| &a.i).eq(before.accounts.iter().map(|a| &a.i)));
     // The renewal asked for is done, the next one open.
-    s.now += 60;
-    let items = s.refresh::<EnableBanking>("fr")["tasks"][0]["items"].clone();
+    s.refresh::<EnableBanking>("fr");
+    let items = a_minute_later(&mut s)["tasks"][0]["items"].clone();
     assert_eq!(after.done, task["items"][0]["id"].as_str().unwrap());
     assert!(items[0]["state"] == "open" && items[0]["id"] != items[1]["id"] && items[1]["id"] == task["items"][0]["id"] && items[1]["state"] == "done", "{items}");
     // A renewal given up leaves what stood.

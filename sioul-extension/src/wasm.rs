@@ -92,6 +92,26 @@ pub fn alloc(len: i32) -> i32 {
     Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8 as i32
 }
 
+/// The memory a call takes at once, in bytes: half of what Sioul allows.
+const AT_ONCE: usize = 32 << 20;
+
+/// Before anything else, two faults of Sioul's engine up to 0.7.1 at least are
+/// kept away from (found on 2 January 2027). It gives a call its steps in slices:
+///
+/// - a memory that grows as a slice ends is taken for one refused, and the
+///   call stops ("it asked for too much memory"). So the memory is taken at
+///   once, in the first slice, and kept by the allocator, which gives none back;
+/// - a function first used as a slice ends stops the call too ("it took too
+///   long"), about one long call in thirty. So each call
+///   begins with a few steps more or less, by its clock: the next one, on the
+///   same data, does not end its slices at the same places.
+fn settle() {
+    drop(std::hint::black_box(Vec::<u8>::with_capacity(AT_ONCE)));
+    for step in 0..Sioul.now().rem_euclid(61) * 2_000 {
+        std::hint::black_box(step);
+    }
+}
+
 /// `sioul_call`: the call at `ptr` run, its reply given, its buffer freed.
 /// A panic of the extension is written in its log first, with where it
 /// happened and its message (`log`, hidden values replaced by Sioul as every
@@ -99,6 +119,7 @@ pub fn alloc(len: i32) -> i32 {
 pub fn call<E: Extension>(ptr: i32, len: i32) -> i32 {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| std::panic::set_hook(Box::new(|info| Sioul.log(&format!("panicked: {info}")))));
+    settle();
     let len = usize::try_from(len).unwrap_or(0);
     // SAFETY: `ptr` came from `alloc` for this length (one byte when it was 0),
     // and Sioul wrote `len` bytes there; it is taken back once.

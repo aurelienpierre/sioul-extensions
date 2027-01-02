@@ -212,6 +212,11 @@ impl Extension for EnableBanking {
             memo.says(out.reply.problem.as_ref().filter(|_| !ended));
             lines::within(&mut memo.seen, SEEN_BYTES);
             out.memo = serde_json::to_string(&memo).ok();
+            // The renewal is handed by the call that follows in a minute, which asks the bank
+            // nothing: a list of tasks that is gone makes Sioul keep no memo of a reply that has
+            // tasks, and the rhythm and the lines seen would go with it.
+            out.tasks.clear();
+            out.reply.more = true;
         }
         out
     }
@@ -494,14 +499,14 @@ fn short(text: &str, most: usize) -> String {
 /// but the permission's end and the day's reads spent stop all.
 fn read(api: &mut Api, kept: &Kept, now: i64, seen: &mut BTreeMap<String, lines::Seen>) -> (Vec<MoneySet>, Option<(usize, Stop)>) {
     let today = day_text(now);
-    let (mut sets, mut wrong) = (Vec::new(), None);
+    let (mut sets, mut wrong, mut left_out) = (Vec::new(), None, None);
     for (at, account) in kept.accounts.iter().enumerate() {
         let share = api.left() / (kept.accounts.len() - at);
         match account_read(api, kept, account, now, &today, share, seen.entry(account.i.clone()).or_default()) {
             Ok((set, unread)) => {
                 sets.push(set);
                 if unread > 0 {
-                    wrong.get_or_insert((at + 1, Stop::Changed(format!("accounts/transactions: {unread} of them did not read, left out"))));
+                    left_out.get_or_insert((at + 1, Stop::Changed(format!("accounts/transactions: {unread} left out, in another currency or not as expected"))));
                 }
             }
             Err(stop) => {
@@ -515,7 +520,8 @@ fn read(api: &mut Api, kept: &Kept, now: i64, seen: &mut BTreeMap<String, lines:
             }
         }
     }
-    (sets, wrong)
+    // An account that failed is said before a line left out.
+    (sets, wrong.or(left_out))
 }
 
 /// One account: its transactions, and how many did not read; then its
@@ -582,7 +588,10 @@ fn account_read(api: &mut Api, kept: &Kept, account: &Account, now: i64, today: 
 /// cut short is not to be used. A page may be empty and still have a next. A
 /// transaction with a reference that an earlier page gave whole already is that one again.
 fn pages(api: &mut Api, path: &str, query: &[(&str, &str)], most: usize) -> Result<Option<Vec<Value>>, Stop> {
-    let mut all = Vec::new();
+    let mut all: Vec<Value> = Vec::new();
+    // Where each reference was given: only those of one reference are compared, for a long
+    // history compared whole would pass the steps Sioul allows a call.
+    let mut given: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut next: Option<String> = None;
     for _ in 0..most.max(1) {
         let mut query = query.to_vec();
@@ -591,9 +600,18 @@ fn pages(api: &mut Api, path: &str, query: &[(&str, &str)], most: usize) -> Resu
         }
         let mut answer = api.get(path, &query)?;
         match answer["transactions"].take() {
-            Value::Array(mut page) => {
-                page.retain(|one| !["entry_reference", "transaction_id"].iter().any(|n| one[*n].as_str().is_some_and(|r| !r.is_empty())) || !all.contains(one));
-                all.extend(page);
+            Value::Array(page) => {
+                let before = all.len();
+                for one in page {
+                    if let Some(reference) = ["entry_reference", "transaction_id"].iter().find_map(|n| one[*n].as_str().filter(|r| !r.is_empty())) {
+                        let places = given.entry(reference.to_string()).or_default();
+                        if places.iter().any(|at| *at < before && all[*at] == one) {
+                            continue;
+                        }
+                        places.push(all.len());
+                    }
+                    all.push(one);
+                }
             }
             _ => return Err(Stop::Changed("accounts/transactions: an answer without transactions".into())),
         }
