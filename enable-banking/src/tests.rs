@@ -457,6 +457,13 @@ fn a_renewal_asks_for_nothing_again() {
     assert_eq!(reply, json!({ "signed_in": true }));
     let after: Kept = serde_json::from_str(s.secret.as_deref().unwrap()).unwrap();
     assert!(after.until == s.now + 180 * DAY - 60 && after.accounts.iter().map(|a| &a.i).eq(before.accounts.iter().map(|a| &a.i)));
+    // What was said of the permission before never holds the new one back.
+    let mut memo: Memo = serde_json::from_str(s.memo.as_deref().unwrap()).unwrap();
+    (memo.l, memo.w) = (s.now - 120, s.now + WAIT);
+    memo.says(Some(&Problem::new(ProblemKind::SignIn, "before")));
+    s.memo = serde_json::to_string(&memo).ok();
+    let reply = s.refresh::<EnableBanking>("fr");
+    assert!(reply["problem"].is_null() && reply["money"].is_array(), "{reply}");
     // The renewal asked for is done, the next one open.
     s.refresh::<EnableBanking>("fr");
     let items = a_minute_later(&mut s)["tasks"][0]["items"].clone();
